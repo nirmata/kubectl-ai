@@ -516,7 +516,10 @@ func (c *anthropicChat) processAPIMessage(msg *api.Message) ([]anthropicContentB
 
 	case api.MessageTypeToolCallRequest:
 		if msg.Payload != nil {
-			var toolCallData map[string]any
+			toolCallData, err := payloadAsMap(msg.Payload)
+			if err != nil {
+				return nil, fmt.Errorf("failed to read tool call payload: %w", err)
+			}
 
 			toolUse, err := c.createToolUseFromPayload(toolCallData)
 			if err != nil {
@@ -532,7 +535,10 @@ func (c *anthropicChat) processAPIMessage(msg *api.Message) ([]anthropicContentB
 
 	case api.MessageTypeToolCallResponse:
 		if msg.Payload != nil {
-			var toolResultData map[string]any
+			toolResultData, err := payloadAsMap(msg.Payload)
+			if err != nil {
+				return nil, fmt.Errorf("failed to read tool result payload: %w", err)
+			}
 
 			toolResult, err := c.createToolResultFromPayload(toolResultData)
 			if err != nil {
@@ -550,6 +556,38 @@ func (c *anthropicChat) processAPIMessage(msg *api.Message) ([]anthropicContentB
 	}
 
 	return contentBlocks, nil
+}
+
+// payloadAsMap returns a tool call or tool result payload as a map. History loaded from
+// storage carries a map[string]any; a JSON string or any other JSON-encodable value is
+// decoded the same way.
+func payloadAsMap(payload any) (map[string]any, error) {
+	switch p := payload.(type) {
+	case map[string]any:
+		return p, nil
+	case string:
+		var m map[string]any
+		if err := json.Unmarshal([]byte(p), &m); err != nil {
+			return nil, err
+		}
+		return m, nil
+	case []byte:
+		var m map[string]any
+		if err := json.Unmarshal(p, &m); err != nil {
+			return nil, err
+		}
+		return m, nil
+	default:
+		raw, err := json.Marshal(p)
+		if err != nil {
+			return nil, err
+		}
+		var m map[string]any
+		if err := json.Unmarshal(raw, &m); err != nil {
+			return nil, err
+		}
+		return m, nil
+	}
 }
 
 func (c *anthropicChat) createToolUseFromPayload(payload map[string]any) (*anthropicContentBlock, error) {
