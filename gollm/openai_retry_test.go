@@ -710,3 +710,44 @@ func TestOpenAIFailedInputIsACopy(t *testing.T) {
 		t.Errorf("next request sent %s", got)
 	}
 }
+
+// An empty reply is recorded as failed before the usage is yielded: a caller that sends from inside
+// the loop on the usage response keeps that turn, and its next input is not taken for a resend.
+func TestOpenAIEmptyReplyRecordedBeforeTheUsage(t *testing.T) {
+	srv := newChatServer(t, func(w http.ResponseWriter, _ *http.Request, n int) {
+		if n == 1 {
+			w.Header().Set("Content-Type", "text/event-stream")
+			writeChunk(w, `{"id":"c1","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":"length"}]}`)
+			writeChunk(w, `{"id":"c1","object":"chat.completion.chunk","model":"m","choices":[],"usage":{"prompt_tokens":3,"completion_tokens":0,"total_tokens":3}}`)
+			writeChunk(w, "[DONE]")
+			return
+		}
+		writeCompletion(w, "ok")
+	})
+	chat := newTestOpenAIClient(t, srv.URL).StartChat("sys", "m")
+	it, err := chat.SendStreaming(context.Background(), "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sent := false
+	for r, err := range it {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r != nil && r.UsageMetadata() != nil && !sent {
+			if _, err := chat.Send(context.Background(), "b"); err != nil {
+				t.Fatal(err)
+			}
+			sent = true
+		}
+	}
+	if !sent {
+		t.Fatal("no usage response")
+	}
+	if _, err := chat.Send(context.Background(), "a"); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(messageShape(t, srv.body(t, 2)), "|"); got != "system:sys|user:a|user:b|assistant:ok|user:a" {
+		t.Errorf("next turn sent %s", got)
+	}
+}

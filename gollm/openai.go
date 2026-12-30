@@ -611,6 +611,7 @@ func (cs *openAIChatSession) SendStreaming(ctx context.Context, contents ...any)
 				ToolCalls: currentToolCalls,
 			})
 		}
+		fail() // no reply was kept: record that before the usage is yielded
 
 		// The usage chunk has no choices and so was not yielded above. Only this last
 		// response reports usage, so a caller that adds up every response counts it once.
