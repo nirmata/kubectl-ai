@@ -142,7 +142,7 @@ func NewAnthropicClient(ctx context.Context, opts ClientOptions) (*AnthropicClie
 		return nil, err
 	}
 	if baseURL != nil {
-		klog.V(1).Infof("Using Anthropic base URL from ClientOptions.BaseURL: %s", baseURL)
+		klog.V(4).Infof("Using Anthropic base URL from ClientOptions.BaseURL: %s", baseURL)
 	} else if baseURL, err = anthropicBaseURLFromEnv(opts); err != nil {
 		return nil, err
 	}
@@ -187,13 +187,13 @@ func anthropicBaseURLFromEnv(opts ClientOptions) (*url.URL, error) {
 	if baseURLStr == "" {
 		if opts.URL != nil && opts.URL.Host != "" {
 			baseURLStr = opts.URL.Scheme + "://" + opts.URL.Host
-			klog.V(1).Infof("Using base URL from ClientOptions: %s", baseURLStr)
+			klog.V(4).Infof("Using base URL from ClientOptions: %s", baseURLStr)
 		} else {
 			baseURLStr = defaultAnthropicBaseURL
-			klog.V(1).Infof("Using default Anthropic endpoint: %s", baseURLStr)
+			klog.V(4).Infof("Using default Anthropic endpoint: %s", baseURLStr)
 		}
 	} else {
-		klog.V(1).Infof("Using Anthropic base URL from environment: %s", baseURLStr)
+		klog.V(4).Infof("Using Anthropic base URL from environment: %s", baseURLStr)
 	}
 
 	baseURL, err := url.Parse(baseURLStr)
@@ -269,7 +269,7 @@ func (c *AnthropicClient) ListModels(ctx context.Context) ([]string, error) {
 
 	if httpResp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(httpResp.Body)
-		klog.V(1).Infof("API returned error status %d, falling back to hardcoded list: %s", httpResp.StatusCode, string(body))
+		klog.V(4).Infof("API returned error status %d, falling back to hardcoded list: %s", httpResp.StatusCode, string(body))
 		return anthropicHardcodedModels, nil
 	}
 
@@ -746,7 +746,8 @@ func (c *anthropicChat) Send(ctx context.Context, contents ...any) (ChatResponse
 	// Execute request
 	httpResp, err := c.client.streamClient.Do(httpReq)
 	if err != nil {
-		klog.Errorf("HTTP request failed: %v", err)
+		// The error names the endpoint.
+		klog.V(4).Infof("HTTP request failed: %v", err)
 		return nil, fmt.Errorf("executing request: %w", err)
 	}
 	defer httpResp.Body.Close()
@@ -754,7 +755,8 @@ func (c *anthropicChat) Send(ctx context.Context, contents ...any) (ChatResponse
 	// Handle non-200 responses
 	if httpResp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(httpResp.Body)
-		klog.Errorf("Anthropic API returned error: status=%d, body=%s", httpResp.StatusCode, string(body))
+		// The body can carry what the endpoint echoes back.
+		klog.V(4).Infof("Anthropic API returned error: status=%d, body=%s", httpResp.StatusCode, string(body))
 		var errorResp anthropicErrorResponse
 		if err := json.Unmarshal(body, &errorResp); err == nil {
 			return nil, NewAPIError(httpResp.StatusCode, errorResp.Error.Message, fmt.Errorf("%s: %s", errorResp.Error.Type, errorResp.Error.Message))
@@ -851,7 +853,7 @@ func (c *anthropicChat) SendStreaming(ctx context.Context, contents ...any) (Cha
 	// Build URL
 	u := c.client.baseURL.JoinPath("v1", "messages")
 	reqURL := u.String()
-	klog.V(1).Infof("Sending streaming POST request to: %s", reqURL)
+	klog.V(4).Infof("Sending streaming POST request to: %s", reqURL)
 
 	// Create HTTP request; the idle timer below cancels its context.
 	ctx, cancel := context.WithCancelCause(ctx)
@@ -885,7 +887,8 @@ func (c *anthropicChat) SendStreaming(ctx context.Context, contents ...any) (Cha
 			ue.Err = cause
 		}
 		cancel(nil)
-		klog.Errorf("Streaming HTTP request failed: %v", err)
+		// The error names the endpoint.
+		klog.V(4).Infof("Streaming HTTP request failed: %v", err)
 		return nil, fmt.Errorf("executing request: %w", err)
 	}
 	idle.Reset(c.client.streamIdle)
@@ -897,7 +900,8 @@ func (c *anthropicChat) SendStreaming(ctx context.Context, contents ...any) (Cha
 		defer httpResp.Body.Close()
 		body, _ := io.ReadAll(httpResp.Body)
 		idle.Stop()
-		klog.Errorf("Anthropic streaming API returned error: status=%d, body=%s", httpResp.StatusCode, string(body))
+		// The body can carry what the endpoint echoes back.
+		klog.V(4).Infof("Anthropic streaming API returned error: status=%d, body=%s", httpResp.StatusCode, string(body))
 		var errorResp anthropicErrorResponse
 		if err := json.Unmarshal(body, &errorResp); err == nil {
 			return nil, NewAPIError(httpResp.StatusCode, errorResp.Error.Message, fmt.Errorf("%s: %s", errorResp.Error.Type, errorResp.Error.Message))

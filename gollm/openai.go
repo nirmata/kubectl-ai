@@ -19,8 +19,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"strings"
+	"time"
 
 	openai "github.com/openai/openai-go"
 	"github.com/openai/openai-go/option"
@@ -72,6 +74,13 @@ func init() {
 // OpenAIClient implements the gollm.Client interface for OpenAI models.
 type OpenAIClient struct {
 	client openai.Client
+	// replyHTTP has no total timeout. Chat Send bounds its reply with maxReplyWait and
+	// SendStreaming with streamIdle, so a long reply is not cut at the 180 s client Timeout.
+	replyHTTP *http.Client
+	// streamIdle bounds SendStreaming: the upload and the wait for response headers must
+	// end within streamIdle, the iterator must start within streamIdle of the headers,
+	// and then each chunk must arrive within streamIdle. Otherwise the request is cancelled.
+	streamIdle time.Duration
 }
 
 // Ensure OpenAIClient implements the Client interface.
@@ -85,8 +94,9 @@ func NewOpenAIClient(ctx context.Context, opts ClientOptions) (*OpenAIClient, er
 		return nil, errors.New("OpenAI API key not found. Set via OPENAI_API_KEY env var or WithAPIKey")
 	}
 
-	// Set options for client creation
-	options := []option.RequestOption{option.WithAPIKey(apiKey)}
+	// Set options for client creation. openai-go's own retries are off: chats are
+	// retried by RetryChat, which would otherwise repeat each of openai-go's attempts.
+	options := []option.RequestOption{option.WithAPIKey(apiKey), option.WithMaxRetries(0)}
 
 	// Check for custom endpoint or API base URL:
 	// WithBaseURL > OPENAI_ENDPOINT > OPENAI_API_BASE
@@ -102,7 +112,7 @@ func NewOpenAIClient(ctx context.Context, opts ClientOptions) (*OpenAIClient, er
 	}
 
 	if baseURL != "" {
-		klog.Infof("Using custom OpenAI base URL: %s", baseURL)
+		klog.V(4).Infof("Using custom OpenAI base URL: %s", baseURL)
 		options = append(options, option.WithBaseURL(baseURL))
 	}
 
@@ -110,9 +120,13 @@ func NewOpenAIClient(ctx context.Context, opts ClientOptions) (*OpenAIClient, er
 	httpClient := createCustomHTTPClient(opts.SkipVerifySSL, opts.WrapTransport)
 	httpClient = withJournaling(httpClient)
 	options = append(options, option.WithHTTPClient(httpClient))
+	replyHTTP := *httpClient
+	replyHTTP.Timeout = 0
 
 	return &OpenAIClient{
-		client: openai.NewClient(options...),
+		client:     openai.NewClient(options...),
+		replyHTTP:  &replyHTTP,
+		streamIdle: maxReplyWait,
 	}, nil
 }
 
@@ -168,9 +182,11 @@ func (c *OpenAIClient) StartChat(systemPrompt, model string) Chat {
 	}
 
 	return &openAIChatSession{
-		client:  c.client,
-		history: history,
-		model:   selectedModel,
+		client:     c.client,
+		replyHTTP:  c.replyHTTP,
+		streamIdle: c.streamIdle,
+		history:    history,
+		model:      selectedModel,
 		// functionDefinitions and tools will be set later via SetFunctionDefinitions
 	}
 }
@@ -204,7 +220,7 @@ func (c *OpenAIClient) GenerateCompletion(ctx context.Context, req *CompletionRe
 	})
 
 	if err != nil {
-		return nil, fmt.Errorf("failed to generate OpenAI completion: %w", err)
+		return nil, openAIError("failed to generate OpenAI completion", err)
 	}
 
 	// Check if there are choices and a message
@@ -247,6 +263,8 @@ func (c *OpenAIClient) ListModels(ctx context.Context) ([]string, error) {
 
 type openAIChatSession struct {
 	client              openai.Client
+	replyHTTP           *http.Client  // nil: the client's own (tests that build a session directly)
+	streamIdle          time.Duration // 0: maxReplyWait
 	history             []openai.ChatCompletionMessageParamUnion
 	model               string
 	functionDefinitions []*FunctionDefinition            // Stored in gollm format
@@ -302,13 +320,16 @@ func (cs *openAIChatSession) Send(ctx context.Context, contents ...any) (ChatRes
 		chatReq.Tools = cs.tools
 	}
 
-	// Call the OpenAI API
+	// Call the OpenAI API. The 180 s client Timeout would cut off a long reply;
+	// allow maxReplyWait instead.
 	klog.V(1).InfoS("Sending request to OpenAI Chat API", "model", cs.model, "messages", len(chatReq.Messages), "tools", len(chatReq.Tools))
-	completion, err := cs.client.Chat.Completions.New(ctx, chatReq)
+	ctx, cancel := context.WithTimeout(ctx, maxReplyWait)
+	defer cancel()
+	completion, err := cs.client.Chat.Completions.New(ctx, chatReq, cs.replyOptions()...)
 	if err != nil {
-		// TODO: Check if error is retryable using cs.IsRetryableError
-		klog.Errorf("OpenAI ChatCompletion API error: %v", err)
-		return nil, fmt.Errorf("OpenAI chat completion failed: %w", err)
+		// The error text can carry the endpoint and the response body.
+		klog.V(4).Infof("OpenAI ChatCompletion API error: %v", err)
+		return nil, openAIError("OpenAI chat completion failed", err)
 	}
 	klog.V(1).InfoS("Received response from OpenAI Chat API", "id", completion.ID, "choices", len(completion.Choices))
 
@@ -349,6 +370,8 @@ func (cs *openAIChatSession) SendStreaming(ctx context.Context, contents ...any)
 	if len(cs.tools) > 0 {
 		chatReq.Tools = cs.tools
 	}
+	// Ask for the token usage of the whole reply; it comes in a last chunk with no choices.
+	chatReq.StreamOptions = openai.ChatCompletionStreamOptionsParam{IncludeUsage: openai.Bool(true)}
 
 	// Start the OpenAI streaming request
 	klog.V(1).InfoS("Sending streaming request to OpenAI API",
@@ -356,13 +379,33 @@ func (cs *openAIChatSession) SendStreaming(ctx context.Context, contents ...any)
 		"messageCount", len(chatReq.Messages),
 		"toolCount", len(chatReq.Tools))
 
-	stream := cs.client.Chat.Completions.NewStreaming(ctx, chatReq)
+	// Nothing else bounds the upload, the header wait or the stream: the reply client
+	// has no total timeout. Cancel an upload and header wait longer than streamIdle;
+	// then, re-armed at the headers, an iterator not run within streamIdle or a stream
+	// that goes silent for streamIdle.
+	idleFor := cs.streamIdle
+	if idleFor <= 0 {
+		idleFor = maxReplyWait
+	}
+	ctx, cancel := context.WithCancelCause(ctx)
+	idle := time.AfterFunc(idleFor, func() { cancel(errOpenAIStreamIdle) })
+	stream := cs.client.Chat.Completions.NewStreaming(ctx, chatReq, cs.replyOptions()...)
+	if err := stream.Err(); err != nil {
+		idle.Stop()
+		defer cancel(nil)
+		stream.Close()
+		klog.V(4).Infof("Error starting OpenAI stream: %v", err)
+		return nil, openAIError("OpenAI streaming error", streamCause(ctx, err))
+	}
+	idle.Reset(idleFor)
 
 	// Create an accumulator to track the full response
 	acc := openai.ChatCompletionAccumulator{}
 
 	// Create and return the stream iterator
 	return func(yield func(ChatResponse, error) bool) {
+		defer cancel(nil)
+		defer idle.Stop()
 		defer stream.Close()
 
 		var lastResponseChunk *openAIChatStreamResponse
@@ -371,6 +414,7 @@ func (cs *openAIChatSession) SendStreaming(ctx context.Context, contents ...any)
 
 		// Process stream chunks
 		for stream.Next() {
+			idle.Reset(idleFor)
 			chunk := stream.Current()
 
 			// Update the accumulator with the new chunk
@@ -438,10 +482,12 @@ func (cs *openAIChatSession) SendStreaming(ctx context.Context, contents ...any)
 
 		// Check for errors after streaming completes
 		if err := stream.Err(); err != nil {
-			klog.Errorf("Error in OpenAI streaming: %v", err)
-			yield(nil, fmt.Errorf("OpenAI streaming error: %w", err))
+			// The error text can carry the endpoint and the response body.
+			klog.V(4).Infof("Error in OpenAI streaming: %v", err)
+			yield(nil, openAIError("OpenAI streaming error", streamCause(ctx, err)))
 			return
 		}
+		idle.Stop()
 
 		// Update conversation history with the complete message
 		if lastResponseChunk != nil {
@@ -457,7 +503,44 @@ func (cs *openAIChatSession) SendStreaming(ctx context.Context, contents ...any)
 				"content_present", completeMessage.Content != "",
 				"tool_calls", len(completeMessage.ToolCalls))
 		}
+
+		// The usage chunk has no choices and so was not yielded above.
+		if acc.Usage.TotalTokens > 0 {
+			yield(&openAIChatStreamResponse{accumulator: acc}, nil)
+		}
 	}, nil
+}
+
+// errOpenAIStreamIdle is the cause of a stream cancelled by its idle timer. It is a
+// timeout, so DefaultIsRetryableError retries it.
+var errOpenAIStreamIdle = fmt.Errorf("OpenAI stream idle: %w", context.DeadlineExceeded)
+
+// streamCause returns the idle timeout in place of the context.Canceled that the
+// HTTP stack reports when the idle timer cancelled the request.
+func streamCause(ctx context.Context, err error) error {
+	if cause := context.Cause(ctx); errors.Is(cause, errOpenAIStreamIdle) && !errors.Is(err, errOpenAIStreamIdle) {
+		return fmt.Errorf("%w (%v)", cause, err)
+	}
+	return err
+}
+
+// replyOptions sends a chat request through the client without a total timeout.
+func (cs *openAIChatSession) replyOptions() []option.RequestOption {
+	if cs.replyHTTP == nil {
+		return nil
+	}
+	return []option.RequestOption{option.WithHTTPClient(cs.replyHTTP)}
+}
+
+// openAIError returns err as an *APIError with the HTTP status when the API answered
+// with an error status, so that DefaultIsRetryableError and callers see the status.
+// Message is the error message from the response body, if it has one.
+func openAIError(what string, err error) error {
+	var apiErr *openai.Error
+	if errors.As(err, &apiErr) && apiErr.StatusCode != 0 {
+		return NewAPIError(apiErr.StatusCode, apiErr.Message, fmt.Errorf("%s: %w", what, err))
+	}
+	return fmt.Errorf("%s: %w", what, err)
 }
 
 // IsRetryableError determines if an error from the OpenAI API should be retried.
@@ -468,8 +551,19 @@ func (cs *openAIChatSession) IsRetryableError(err error) bool {
 	return DefaultIsRetryableError(err)
 }
 
+// Initialize replaces the chat's history with a resumed conversation, after the
+// system prompt that StartChat set. See openAIHistory.
 func (cs *openAIChatSession) Initialize(messages []*api.Message) error {
-	klog.Warning("chat history persistence is not supported for provider 'openai', using in-memory chat history")
+	var system []openai.ChatCompletionMessageParamUnion
+	for _, m := range cs.history {
+		if m.OfSystem == nil {
+			break
+		}
+		system = append(system, m)
+	}
+	restored := openAIHistory(messages)
+	cs.history = append(system, restored...)
+	klog.V(1).Infof("OpenAI chat initialized: %d of %d messages restored", len(restored), len(messages))
 	return nil
 }
 
@@ -563,7 +657,9 @@ type openAIChatStreamResponse struct {
 // Update Candidates() to use accumulated content
 func (r *openAIChatStreamResponse) Candidates() []Candidate {
 	if len(r.streamChunk.Choices) == 0 {
-		return nil
+		// The usage response: one candidate with no parts, for callers that read
+		// Candidates()[0] of every response.
+		return []Candidate{&openAIStreamCandidate{}}
 	}
 
 	candidates := make([]Candidate, len(r.streamChunk.Choices))
