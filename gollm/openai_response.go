@@ -22,7 +22,6 @@ import (
 	"log"
 
 	openai "github.com/openai/openai-go"
-	"github.com/openai/openai-go/option"
 	"github.com/openai/openai-go/responses"
 	"k8s.io/klog/v2"
 
@@ -97,7 +96,7 @@ func (cs *openAIResponseChatSession) SendStreaming(ctx context.Context, contents
 		"messageCount", len(cs.params.Input.OfInputItemList),
 		"toolCount", len(cs.params.Tools))
 
-	resp, err := cs.client.Responses.New(ctx, cs.params, option.WithMaxRetries(0)) // RetryChat retries chats
+	resp, err := cs.client.Responses.New(ctx, cs.params)
 	if err == nil {
 		for _, output := range resp.Output {
 			switch output.AsAny().(type) {

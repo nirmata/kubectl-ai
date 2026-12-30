@@ -490,9 +490,141 @@ func TestRefusesField(t *testing.T) {
 		"Unknown parameter: 'stream_options'.":                   true,
 		"blocked: {\"stream_options\":{}}":                       false,
 		"rate limited":                                           false,
+		// The words of a refusal elsewhere in an error that quotes the request.
+		`blocked: {"stream_options":{"include_usage":true},"model":"m","messages":[{"role":"user","content":"remove the unknown pods"}]}`:            false,
+		`Unsupported value: 'messages[3].role' does not support 'tool' with this model. Request: {"messages":[{"role":"tool"}],"stream_options":{}}`: false,
 	} {
 		if got := RefusesField(msg, "stream_options"); got != want {
 			t.Errorf("RefusesField(%q) = %v; want %v", msg, got, want)
 		}
+	}
+	if !RefusesField("Unknown field: maxtokens", "maxTokens") {
+		t.Error("the field's case should not matter")
+	}
+}
+
+// A resend after Initialize is a new turn: the input of a request that failed before is
+// not taken for it, even when the restored history happens to be as long.
+func TestOpenAIInitializeClearsTheFailedInput(t *testing.T) {
+	srv := newChatServer(t, func(w http.ResponseWriter, _ *http.Request, n int) {
+		if n == 1 {
+			writeStatus(w, http.StatusServiceUnavailable, `{"error":{"message":"down"}}`)
+			return
+		}
+		writeCompletion(w, "ok")
+	})
+	chat := newTestOpenAIClient(t, srv.URL).StartChat("sys", "m")
+	if _, err := chat.Send(context.Background(), "hi"); err == nil {
+		t.Fatal("want the 503")
+	}
+	if err := chat.Initialize([]*api.Message{{Source: api.MessageSourceUser, Type: api.MessageTypeText, Payload: "other convo"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := chat.Send(context.Background(), "hi"); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(messageShape(t, srv.body(t, 1)), "|"); got != "system:sys|user:other convo|user:hi" {
+		t.Errorf("sent %s", got)
+	}
+}
+
+// A user message the endpoint refused as it was (a content filter, a context window
+// overflow) is not kept, so the next turn can go out; a turn of tool results is kept,
+// as its calls need their results.
+func TestOpenAIRefusedRequestDropsTheUserMessage(t *testing.T) {
+	for _, status := range []int{http.StatusBadRequest, http.StatusRequestEntityTooLarge} {
+		for _, streaming := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%d streaming=%v", status, streaming), func(t *testing.T) {
+				srv := newChatServer(t, func(w http.ResponseWriter, _ *http.Request, n int) {
+					switch {
+					case n == 1:
+						w.Header().Set("Content-Type", "application/json")
+						fmt.Fprint(w, `{"id":"c1","object":"chat.completion","model":"m","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"list","arguments":"{}"}}]}}]}`)
+					case n == 2 || n == 3:
+						writeStatus(w, status, `{"error":{"message":"blocked by content policy","type":"invalid_request_error"}}`)
+					case streaming:
+						w.Header().Set("Content-Type", "text/event-stream")
+						writeChunk(w, textChunk("done"))
+						writeChunk(w, "[DONE]")
+					default:
+						writeCompletion(w, "done")
+					}
+				})
+				chat := newTestOpenAIClient(t, srv.URL).StartChat("sys", "m")
+				send := func(c any) error {
+					if !streaming {
+						_, err := chat.Send(context.Background(), c)
+						return err
+					}
+					it, err := chat.SendStreaming(context.Background(), c)
+					return drainOpenAI(t, it, err)
+				}
+				if _, err := chat.Send(context.Background(), "hi"); err != nil { // the model calls list
+					t.Fatal(err)
+				}
+				if err := send(FunctionCallResult{ID: "call_1", Name: "list", Result: map[string]any{"n": 1}}); err == nil {
+					t.Fatal("want the refusal of the tool results")
+				}
+				if err := send("a huge question"); err == nil {
+					t.Fatal("want the refusal of the question")
+				}
+				if err := send("a smaller question"); err != nil {
+					t.Fatal(err)
+				}
+				want := `system:sys|user:hi|assistant call(call_1 list {})|tool:{"n":1} for(call_1)|user:a smaller question`
+				if got := strings.Join(messageShape(t, srv.body(t, 3)), "|"); got != want {
+					t.Errorf("sent\n%s\nwant\n%s", got, want)
+				}
+			})
+		}
+	}
+}
+
+// After an empty reply, or a stream the caller stopped reading, a resend of the same
+// input goes out with it once.
+func TestOpenAIUnansweredInputResentOnce(t *testing.T) {
+	for name, first := range map[string]func(w http.ResponseWriter){
+		"empty completion": func(w http.ResponseWriter) { writeCompletion(w, "") },
+		"empty stream": func(w http.ResponseWriter) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			writeChunk(w, `{"id":"c1","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":"length"}]}`)
+			writeChunk(w, "[DONE]")
+		},
+		"stream not read to its end": func(w http.ResponseWriter) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			writeChunk(w, textChunk("one"))
+			writeChunk(w, textChunk("two"))
+			writeChunk(w, "[DONE]")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := newChatServer(t, func(w http.ResponseWriter, _ *http.Request, n int) {
+				if n == 1 {
+					first(w)
+					return
+				}
+				writeCompletion(w, "ok")
+			})
+			chat := newTestOpenAIClient(t, srv.URL).StartChat("sys", "m")
+			if name == "empty completion" {
+				if _, err := chat.Send(context.Background(), "a"); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				it, err := chat.SendStreaming(context.Background(), "a")
+				if err != nil {
+					t.Fatal(err)
+				}
+				for range it {
+					break // the first response is enough, or the only one
+				}
+			}
+			if _, err := chat.Send(context.Background(), "a"); err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Join(messageShape(t, srv.body(t, 1)), "|"); got != "system:sys|user:a" {
+				t.Errorf("resend sent %s", got)
+			}
+		})
 	}
 }

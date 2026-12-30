@@ -275,9 +275,11 @@ type openAIChatSession struct {
 	tools               []openai.ChatCompletionToolParam // Stored in OpenAI format
 	noStreamUsage       bool                             // the endpoint refused stream_options once
 	// failedInput is the contents of the last request that failed, kept in the history
-	// (failedLen long after it); a resend of the same contents is not added again.
-	failedInput []any
-	failedLen   int
+	// (failedLen long after it, failedBefore before it was added); a resend of the same
+	// contents is not added again.
+	failedInput  []any
+	failedLen    int
+	failedBefore []openai.ChatCompletionMessageParamUnion
 }
 
 // Ensure openAIChatSession implements the Chat interface.
@@ -313,49 +315,76 @@ func (cs *openAIChatSession) SetFunctionDefinitions(defs []*FunctionDefinition) 
 
 // addInput appends contents to the history for a request, unless they are the input of
 // the last request, which failed and left them there: RetryChat's next attempt, or the
-// caller's resend, then goes out with them once.
+// caller's resend, then goes out with them once. It returns the history from before
+// the input was added, for undoInput.
 //
 // A failed request keeps its input in the history rather than taking it out. Tool
 // results already ran: without them the next turn would lose the calls they answer,
 // and the model would not know that, say, a delete happened. A user message the model
-// never answered is a valid history too.
-func (cs *openAIChatSession) addInput(contents []any) error {
+// never answered is a valid history too. Only a request the endpoint refused as it was
+// (undoInput) loses a user message, so that the caller can change it.
+func (cs *openAIChatSession) addInput(contents []any) ([]openai.ChatCompletionMessageParamUnion, error) {
 	if cs.failedInput != nil && len(cs.history) == cs.failedLen && reflect.DeepEqual(contents, cs.failedInput) {
 		cs.failedInput = nil
 		klog.V(2).Info("OpenAI chat: resending the input of the failed request, already in the history")
-		return nil
+		return cs.failedBefore, nil
 	}
 	cs.failedInput = nil
 	before := cs.history
 	if err := cs.addContents(contents); err != nil {
 		cs.history = before
-		return err
+		return nil, err
 	}
-	return nil
+	return before, nil
 }
 
 // failed records that the request for contents failed; its input stays in the history.
-func (cs *openAIChatSession) failed(contents []any) {
-	cs.failedInput, cs.failedLen = contents, len(cs.history)
+// before is the history addInput returned for it.
+func (cs *openAIChatSession) failed(contents []any, before []openai.ChatCompletionMessageParamUnion) {
+	cs.failedInput, cs.failedLen, cs.failedBefore = contents, len(cs.history), before
 }
 
-// appendReply adds the model's reply to the history, unless it is empty: the API refuses
-// an assistant message with neither content nor tool calls, so keeping one would fail
-// every later turn.
-func (cs *openAIChatSession) appendReply(msg openai.ChatCompletionMessage) {
+// failedRequest records a request that failed before any reply. One the endpoint
+// refused as it was (400, 413 or 422: a content filter, a context window overflow)
+// that carried only user messages is taken out of the history, as Anthropic and
+// Bedrock do: kept, it would fail every later turn, and the caller could not change
+// it. A turn with tool results stays (see addInput).
+func (cs *openAIChatSession) failedRequest(contents []any, before []openai.ChatCompletionMessageParamUnion, err error) {
+	var apiErr *openai.Error
+	refused := errors.As(err, &apiErr) && (apiErr.StatusCode == http.StatusBadRequest ||
+		apiErr.StatusCode == http.StatusRequestEntityTooLarge || apiErr.StatusCode == http.StatusUnprocessableEntity)
+	if refused && !slices.ContainsFunc(contents, isFunctionCallResult) {
+		cs.history, cs.failedInput = before, nil
+		klog.V(2).Info("OpenAI chat: the endpoint refused the request; its user message is not kept")
+		return
+	}
+	cs.failed(contents, before)
+}
+
+func isFunctionCallResult(c any) bool {
+	_, ok := c.(FunctionCallResult)
+	return ok
+}
+
+// appendReply adds the model's reply to the history and reports whether it did. An
+// empty reply is not added: the API refuses an assistant message with neither content
+// nor tool calls, so keeping one would fail every later turn.
+func (cs *openAIChatSession) appendReply(msg openai.ChatCompletionMessage) bool {
 	if msg.Content == "" && len(msg.ToolCalls) == 0 && msg.Refusal == "" {
 		klog.V(2).Info("OpenAI chat: empty reply not added to history")
-		return
+		return false
 	}
 	cs.history = append(cs.history, msg.ToParam())
 	klog.V(2).InfoS("Added assistant message to history", "content_present", msg.Content != "", "tool_calls", len(msg.ToolCalls))
+	return true
 }
 
 // Send sends the user message(s), appends to history, and gets the LLM response.
 func (cs *openAIChatSession) Send(ctx context.Context, contents ...any) (ChatResponse, error) {
 	klog.V(1).InfoS("openAIChatSession.Send called", "model", cs.model, "history_len", len(cs.history))
 
-	if err := cs.addInput(contents); err != nil {
+	before, err := cs.addInput(contents)
+	if err != nil {
 		return nil, err
 	}
 
@@ -375,7 +404,7 @@ func (cs *openAIChatSession) Send(ctx context.Context, contents ...any) (ChatRes
 	defer cancel()
 	completion, err := cs.client.Chat.Completions.New(ctx, chatReq, cs.replyOptions()...)
 	if err != nil {
-		cs.failed(contents)
+		cs.failedRequest(contents, before, err)
 		// The error text can carry the endpoint and the response body.
 		klog.V(4).Infof("OpenAI ChatCompletion API error: %v", err)
 		return nil, openAIError("OpenAI chat completion failed", err)
@@ -384,13 +413,16 @@ func (cs *openAIChatSession) Send(ctx context.Context, contents ...any) (ChatRes
 
 	// Process the response
 	if len(completion.Choices) == 0 {
-		cs.failed(contents)
+		cs.failed(contents, before)
 		klog.Warning("Received response with no choices from OpenAI")
 		return nil, errors.New("received empty response from OpenAI (no choices)")
 	}
 
-	// Add assistant's response (first choice) to history
-	cs.appendReply(completion.Choices[0].Message)
+	// Add assistant's response (first choice) to history; after an empty one, the input
+	// stays as for a failed request, so a resend does not add it twice.
+	if !cs.appendReply(completion.Choices[0].Message) {
+		cs.failed(contents, before)
+	}
 
 	// Wrap the response
 	resp := &openAIChatResponse{
@@ -404,7 +436,8 @@ func (cs *openAIChatSession) Send(ctx context.Context, contents ...any) (ChatRes
 func (cs *openAIChatSession) SendStreaming(ctx context.Context, contents ...any) (ChatResponseIterator, error) {
 	klog.V(1).InfoS("Starting OpenAI streaming request", "model", cs.model)
 
-	if err := cs.addInput(contents); err != nil {
+	before, err := cs.addInput(contents)
+	if err != nil {
 		return nil, err
 	}
 
@@ -451,7 +484,7 @@ func (cs *openAIChatSession) SendStreaming(ctx context.Context, contents ...any)
 		idle.Stop()
 		defer cancel(nil)
 		stream.Close()
-		cs.failed(contents)
+		cs.failedRequest(contents, before, err)
 		klog.V(4).Infof("Error starting OpenAI stream: %v", err)
 		return nil, openAIError("OpenAI streaming error", streamCause(ctx, err))
 	}
@@ -465,6 +498,15 @@ func (cs *openAIChatSession) SendStreaming(ctx context.Context, contents ...any)
 		defer cancel(nil)
 		defer idle.Stop()
 		defer stream.Close()
+		// Unless the reply is added to the history, the input stays as for a failed
+		// request: a stream that failed, was refused, came back empty, or that the
+		// caller stopped reading.
+		replied := false
+		defer func() {
+			if !replied {
+				cs.failed(contents, before)
+			}
+		}()
 
 		var lastResponseChunk *openAIChatStreamResponse
 		var currentContent strings.Builder
@@ -494,7 +536,6 @@ func (cs *openAIChatSession) SendStreaming(ctx context.Context, contents ...any)
 			// Handle refusal completion
 			if refusal, ok := acc.JustFinishedRefusal(); ok {
 				klog.V(2).Infof("Refusal stream finished: %v", refusal)
-				cs.failed(contents)
 				yield(nil, fmt.Errorf("model refused to respond: %v", refusal))
 				return
 			}
@@ -548,8 +589,7 @@ func (cs *openAIChatSession) SendStreaming(ctx context.Context, contents ...any)
 		}
 
 		// Check for errors after streaming completes
-		if err := stream.Err(); err != nil {
-			cs.failed(contents) // a partial reply is not kept
+		if err := stream.Err(); err != nil { // a partial reply is not kept
 			// The error text can carry the endpoint and the response body.
 			klog.V(4).Infof("Error in OpenAI streaming: %v", err)
 			yield(nil, openAIStreamError(streamCause(ctx, err)))
@@ -559,7 +599,7 @@ func (cs *openAIChatSession) SendStreaming(ctx context.Context, contents ...any)
 
 		// Update conversation history with the complete message
 		if lastResponseChunk != nil {
-			cs.appendReply(openai.ChatCompletionMessage{
+			replied = cs.appendReply(openai.ChatCompletionMessage{
 				Content:   currentContent.String(),
 				Role:      "assistant",
 				ToolCalls: currentToolCalls,
@@ -621,18 +661,30 @@ func refusesStreamOptions(err error) bool {
 // does not accept ("unrecognized request argument", "extra inputs are not permitted",
 // "unknown field", ...), as opposed to a message that only quotes the request.
 func RefusesField(msg, field string) bool {
-	m := strings.ToLower(msg)
-	if !strings.Contains(m, field) {
+	m, f := strings.ToLower(msg), strings.ToLower(field)
+	if f == "" {
 		return false
 	}
-	for _, w := range []string{"unrecognized", "unknown", "unsupported", "not supported", "extra", "not permitted",
-		"not allowed", "unexpected", "additional propert", "invalid field", "no such"} {
-		if strings.Contains(m, w) {
-			return true
+	for i := 0; ; {
+		j := strings.Index(m[i:], f)
+		if j < 0 {
+			return false
 		}
+		at := i + j
+		near := m[max(0, at-refusalWindow):min(len(m), at+len(f)+refusalWindow)]
+		for _, w := range []string{"unrecognized", "unknown", "unsupported", "not supported", "extra", "not permitted",
+			"not allowed", "unexpected", "additional propert", "invalid field", "no such"} {
+			if strings.Contains(near, w) {
+				return true
+			}
+		}
+		i = at + len(f)
 	}
-	return false
 }
+
+// refusalWindow is how far from the field's name, in bytes, RefusesField looks for the
+// words of a refusal: an error that quotes the whole request can hold them elsewhere.
+const refusalWindow = 48
 
 // openAIStreamErrorPrefix starts openai-go's error for an error event sent after the
 // stream began; the rest is the event's error object.
@@ -733,6 +785,7 @@ func (cs *openAIChatSession) Initialize(messages []*api.Message) error {
 	}
 	restored := openAIHistory(messages)
 	cs.history = append(system, restored...)
+	cs.failedInput, cs.failedBefore = nil, nil // a resend after this is a new turn
 	klog.V(1).Infof("OpenAI chat initialized: %d of %d messages restored", len(restored), len(messages))
 	return nil
 }
