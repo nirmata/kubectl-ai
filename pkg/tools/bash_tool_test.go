@@ -81,6 +81,16 @@ func TestValidateShellCommandPaths(t *testing.T) {
 		"X=/agent; source ./env.sh; cat $X/etc/passwd",
 		"X=/agent; declare X=/; cat $X/etc/passwd",
 		"X=/agent; X+=/../..; cat $X/etc/passwd",
+		"X=/agent; X[0]=/; cat $X/etc/passwd",
+		"X=/agent; X[1]+=x; X=/; cat $X/etc/passwd",
+		// IFS changes how bash splits $X: `cat /agen /etc/passwd`.
+		"IFS=t; X=/agent; cat $X/etc/passwd",
+		"X=/agent; IFS=t cat $X/etc/passwd",
+		// bash splits the value into two paths; the second is /etc/passwd.
+		"X=\"/agent/a /agent/b/../../etc/passwd\"; cat $X",
+		// Tilde forms other than ~ and ~/ are not expanded by the check.
+		"X=~root && cat $X/.ssh/id_rsa",
+		"X=~+ && cat $X/../etc/passwd",
 		// A value that is not literal is not used.
 		"X=$(echo /agent) && cat $X/etc/passwd",
 		"X=\"$HOME/..\" && cat $X/etc/passwd",

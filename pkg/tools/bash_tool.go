@@ -79,9 +79,10 @@ var rebindsVarsRe = regexp.MustCompile(
 // `SKILL_DIR=/path/to/skill && bash ${SKILL_DIR}/scripts/x.sh`; expanding SKILL_DIR from this
 // process's environment instead gives `/scripts/x.sh`, a path the command never touches.
 //
-// A variable that the rest of the command assigns again is left out, and so is every variable
-// when the rest can rebind them (rebindsVarsRe): those paths are expanded from the environment,
-// as before.
+// A variable that the rest of the command assigns again is left out, and so is one whose value
+// bash would split, glob or tilde-expand differently. Every variable is left out when the
+// command sets IFS or the rest can rebind variables (rebindsVarsRe). Paths that use a variable
+// left out are expanded from the environment, as before.
 func leadingAssignments(command string) map[string]string {
 	local := map[string]string{}
 	rest := command
@@ -91,6 +92,11 @@ func leadingAssignments(command string) map[string]string {
 			break
 		}
 		name, value := rest[m[2]:m[3]], rest[m[4]:m[5]]
+		rest = rest[m[1]:]
+		if name == "IFS" {
+			// The command changes how bash splits every unquoted expansion after it.
+			return nil
+		}
 		switch {
 		case strings.HasPrefix(value, `"`) || strings.HasPrefix(value, "'"):
 			value = value[1 : len(value)-1]
@@ -99,17 +105,24 @@ func leadingAssignments(command string) map[string]string {
 		case strings.HasPrefix(value, "~/"):
 			value = filepath.Join(homeDir(), value[2:])
 		}
+		// Leave out a value that bash would turn into something else when $NAME is used
+		// unquoted: one it splits into words or expands as a glob, or one starting with
+		// another tilde form (~user, ~+, ~-) that this check does not expand.
+		if strings.ContainsAny(value, " \t\n*?[") || strings.HasPrefix(value, "~") {
+			delete(local, name)
+			continue
+		}
 		local[name] = value
-		rest = rest[m[1]:]
 	}
 	if len(local) == 0 {
 		return nil
 	}
-	if rebindsVarsRe.MatchString(rest) {
+	if rebindsVarsRe.MatchString(rest) || strings.Contains(rest, "IFS") {
 		return nil
 	}
 	for name := range local {
-		if regexp.MustCompile(`(?:^|[^A-Za-z0-9_])` + name + `\+?=`).MatchString(rest) {
+		// NAME=, NAME+=, NAME[i]= and NAME[i]+= all set the variable again.
+		if regexp.MustCompile(`(?:^|[^A-Za-z0-9_])` + name + `(?:\[[^\]]*\])?\+?=`).MatchString(rest) {
 			delete(local, name)
 		}
 	}
