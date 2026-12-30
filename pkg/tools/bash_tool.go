@@ -34,16 +34,95 @@ const (
 
 // expandShellVar expands shell variables and syntax using bash
 func expandShellVar(value string) (string, error) {
+	return expandShellVarWith(value, nil)
+}
+
+// expandShellVarWith expands value like expandShellVar, taking a variable from local when the
+// command itself sets it (see leadingAssignments) and from the process environment otherwise.
+func expandShellVarWith(value string, local map[string]string) (string, error) {
 	if strings.Contains(value, "~") {
 		if len(value) >= 2 && value[0] == '~' && os.IsPathSeparator(value[1]) {
-			if runtime.GOOS == "windows" {
-				value = filepath.Join(os.Getenv("USERPROFILE"), value[2:])
-			} else {
-				value = filepath.Join(os.Getenv("HOME"), value[2:])
-			}
+			value = filepath.Join(homeDir(), value[2:])
 		}
 	}
-	return os.ExpandEnv(value), nil
+	return os.Expand(value, func(name string) string {
+		if v, ok := local[name]; ok {
+			return v
+		}
+		return os.Getenv(name)
+	}), nil
+}
+
+func homeDir() string {
+	if runtime.GOOS == "windows" {
+		return os.Getenv("USERPROFILE")
+	}
+	return os.Getenv("HOME")
+}
+
+// leadingAssignmentRe matches one plain assignment at the start of a command, `NAME=value` or
+// `export NAME=value`, ended by `;`, `&&` or a newline, so that it has run before anything after
+// it. The value must be literal: unquoted, single-quoted, or double-quoted without `$`, backticks
+// or backslashes. A space-separated prefix (`NAME=value cmd $NAME`) is not matched: the shell
+// expands $NAME there before the assignment applies.
+var leadingAssignmentRe = regexp.MustCompile(
+	`^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=("[^"$` + "`" + `\\]*"|'[^']*'|[^\s;&|<>()$` + "`" + `"'\\]*)[ \t]*(?:;|&&|\n)`)
+
+// rebindsVarsRe matches builtins and syntax that can set or clear a variable later in a command.
+// When the rest of a command uses any of them, its leading assignments are not trusted.
+var rebindsVarsRe = regexp.MustCompile(
+	`\b(?:eval|source|declare|typeset|local|readonly|unset|read|mapfile|readarray|getopts|for|select|printf|let)\b|(?:^|[;&|(\s])\.\s`)
+
+// leadingAssignments returns the variables a command sets, with literal values, before anything
+// else in it runs, as the shell sees them when it expands the rest of the command. A model that
+// follows a skill's `bash ${SKILL_DIR}/scripts/x.sh` often writes
+// `SKILL_DIR=/path/to/skill && bash ${SKILL_DIR}/scripts/x.sh`; expanding SKILL_DIR from this
+// process's environment instead gives `/scripts/x.sh`, a path the command never touches.
+//
+// A variable that the rest of the command assigns again is left out, and so is every variable
+// when the rest can rebind them (rebindsVarsRe): those paths are expanded from the environment,
+// as before.
+func leadingAssignments(command string) map[string]string {
+	local := map[string]string{}
+	rest := command
+	for {
+		m := leadingAssignmentRe.FindStringSubmatchIndex(rest)
+		if m == nil {
+			break
+		}
+		name, value := rest[m[2]:m[3]], rest[m[4]:m[5]]
+		switch {
+		case strings.HasPrefix(value, `"`) || strings.HasPrefix(value, "'"):
+			value = value[1 : len(value)-1]
+		case value == "~":
+			value = homeDir()
+		case strings.HasPrefix(value, "~/"):
+			value = filepath.Join(homeDir(), value[2:])
+		}
+		local[name] = value
+		rest = rest[m[1]:]
+	}
+	if len(local) == 0 {
+		return nil
+	}
+	if rebindsVarsRe.MatchString(rest) {
+		return nil
+	}
+	for name := range local {
+		if regexp.MustCompile(`(?:^|[^A-Za-z0-9_])` + name + `\+?=`).MatchString(rest) {
+			delete(local, name)
+		}
+	}
+	return local
+}
+
+// deviceTargets are files a command may redirect to or read from whatever the allowed
+// directories are: they hold no data (`2>/dev/null`) or are the command's own streams.
+var deviceTargets = map[string]bool{
+	"/dev/null":   true,
+	"/dev/stdout": true,
+	"/dev/stderr": true,
+	"/dev/stdin":  true,
 }
 
 // validateShellCommandPaths validates that all file paths in a shell command are within allowed directories.
@@ -74,6 +153,7 @@ func validateShellCommandPaths(command, workDir string, allowedDirs []string) er
 	}
 
 	extractedPaths := make(map[string]bool)
+	local := leadingAssignments(command)
 
 	// Extract paths from different patterns
 	for _, pattern := range filePathPatterns {
@@ -92,7 +172,7 @@ func validateShellCommandPaths(command, workDir string, allowedDirs []string) er
 	// Validate each extracted path
 	for rawPath := range extractedPaths {
 		// Expand variables in path
-		expandedPath, err := expandShellVar(rawPath)
+		expandedPath, err := expandShellVarWith(rawPath, local)
 		if err != nil {
 			return fmt.Errorf("failed to expand path %q: %w", rawPath, err)
 		}
@@ -111,6 +191,9 @@ func validateShellCommandPaths(command, workDir string, allowedDirs []string) er
 
 		// Normalize the path (clean up .. and .)
 		absPath = filepath.Clean(absPath)
+		if deviceTargets[absPath] {
+			continue
+		}
 
 		// Check if path is within any allowed directory
 		allowed := false
