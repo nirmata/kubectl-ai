@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -273,6 +274,10 @@ type openAIChatSession struct {
 	functionDefinitions []*FunctionDefinition            // Stored in gollm format
 	tools               []openai.ChatCompletionToolParam // Stored in OpenAI format
 	noStreamUsage       bool                             // the endpoint refused stream_options once
+	// failedInput is the contents of the last request that failed, kept in the history
+	// (failedLen long after it); a resend of the same contents is not added again.
+	failedInput []any
+	failedLen   int
 }
 
 // Ensure openAIChatSession implements the Chat interface.
@@ -306,15 +311,51 @@ func (cs *openAIChatSession) SetFunctionDefinitions(defs []*FunctionDefinition) 
 	return nil
 }
 
+// addInput appends contents to the history for a request, unless they are the input of
+// the last request, which failed and left them there: RetryChat's next attempt, or the
+// caller's resend, then goes out with them once.
+//
+// A failed request keeps its input in the history rather than taking it out. Tool
+// results already ran: without them the next turn would lose the calls they answer,
+// and the model would not know that, say, a delete happened. A user message the model
+// never answered is a valid history too.
+func (cs *openAIChatSession) addInput(contents []any) error {
+	if cs.failedInput != nil && len(cs.history) == cs.failedLen && reflect.DeepEqual(contents, cs.failedInput) {
+		cs.failedInput = nil
+		klog.V(2).Info("OpenAI chat: resending the input of the failed request, already in the history")
+		return nil
+	}
+	cs.failedInput = nil
+	before := cs.history
+	if err := cs.addContents(contents); err != nil {
+		cs.history = before
+		return err
+	}
+	return nil
+}
+
+// failed records that the request for contents failed; its input stays in the history.
+func (cs *openAIChatSession) failed(contents []any) {
+	cs.failedInput, cs.failedLen = contents, len(cs.history)
+}
+
+// appendReply adds the model's reply to the history, unless it is empty: the API refuses
+// an assistant message with neither content nor tool calls, so keeping one would fail
+// every later turn.
+func (cs *openAIChatSession) appendReply(msg openai.ChatCompletionMessage) {
+	if msg.Content == "" && len(msg.ToolCalls) == 0 && msg.Refusal == "" {
+		klog.V(2).Info("OpenAI chat: empty reply not added to history")
+		return
+	}
+	cs.history = append(cs.history, msg.ToParam())
+	klog.V(2).InfoS("Added assistant message to history", "content_present", msg.Content != "", "tool_calls", len(msg.ToolCalls))
+}
+
 // Send sends the user message(s), appends to history, and gets the LLM response.
 func (cs *openAIChatSession) Send(ctx context.Context, contents ...any) (ChatResponse, error) {
 	klog.V(1).InfoS("openAIChatSession.Send called", "model", cs.model, "history_len", len(cs.history))
 
-	// Process and append messages to history. A failed request takes them out again,
-	// so that RetryChat's next attempt does not send them twice.
-	before := cs.history
-	if err := cs.addContents(contents); err != nil {
-		cs.history = before
+	if err := cs.addInput(contents); err != nil {
 		return nil, err
 	}
 
@@ -334,7 +375,7 @@ func (cs *openAIChatSession) Send(ctx context.Context, contents ...any) (ChatRes
 	defer cancel()
 	completion, err := cs.client.Chat.Completions.New(ctx, chatReq, cs.replyOptions()...)
 	if err != nil {
-		cs.history = before
+		cs.failed(contents)
 		// The error text can carry the endpoint and the response body.
 		klog.V(4).Infof("OpenAI ChatCompletion API error: %v", err)
 		return nil, openAIError("OpenAI chat completion failed", err)
@@ -343,16 +384,13 @@ func (cs *openAIChatSession) Send(ctx context.Context, contents ...any) (ChatRes
 
 	// Process the response
 	if len(completion.Choices) == 0 {
-		cs.history = before
+		cs.failed(contents)
 		klog.Warning("Received response with no choices from OpenAI")
 		return nil, errors.New("received empty response from OpenAI (no choices)")
 	}
 
 	// Add assistant's response (first choice) to history
-	assistantMsg := completion.Choices[0].Message
-	// Convert to param type before appending to history
-	cs.history = append(cs.history, assistantMsg.ToParam())
-	klog.V(2).InfoS("Added assistant message to history", "content_present", assistantMsg.Content != "", "tool_calls", len(assistantMsg.ToolCalls))
+	cs.appendReply(completion.Choices[0].Message)
 
 	// Wrap the response
 	resp := &openAIChatResponse{
@@ -366,17 +404,8 @@ func (cs *openAIChatSession) Send(ctx context.Context, contents ...any) (ChatRes
 func (cs *openAIChatSession) SendStreaming(ctx context.Context, contents ...any) (ChatResponseIterator, error) {
 	klog.V(1).InfoS("Starting OpenAI streaming request", "model", cs.model)
 
-	// Process and append messages to history; a failed request takes them out again.
-	before := cs.history
-	if err := cs.addContents(contents); err != nil {
-		cs.history = before
+	if err := cs.addInput(contents); err != nil {
 		return nil, err
-	}
-	sent := len(cs.history)
-	rollback := func() {
-		if len(cs.history) == sent { // nothing was added since this request
-			cs.history = before
-		}
 	}
 
 	// Prepare and send API request
@@ -422,7 +451,7 @@ func (cs *openAIChatSession) SendStreaming(ctx context.Context, contents ...any)
 		idle.Stop()
 		defer cancel(nil)
 		stream.Close()
-		rollback()
+		cs.failed(contents)
 		klog.V(4).Infof("Error starting OpenAI stream: %v", err)
 		return nil, openAIError("OpenAI streaming error", streamCause(ctx, err))
 	}
@@ -465,6 +494,7 @@ func (cs *openAIChatSession) SendStreaming(ctx context.Context, contents ...any)
 			// Handle refusal completion
 			if refusal, ok := acc.JustFinishedRefusal(); ok {
 				klog.V(2).Infof("Refusal stream finished: %v", refusal)
+				cs.failed(contents)
 				yield(nil, fmt.Errorf("model refused to respond: %v", refusal))
 				return
 			}
@@ -519,7 +549,7 @@ func (cs *openAIChatSession) SendStreaming(ctx context.Context, contents ...any)
 
 		// Check for errors after streaming completes
 		if err := stream.Err(); err != nil {
-			rollback()
+			cs.failed(contents) // a partial reply is not kept
 			// The error text can carry the endpoint and the response body.
 			klog.V(4).Infof("Error in OpenAI streaming: %v", err)
 			yield(nil, openAIStreamError(streamCause(ctx, err)))
@@ -529,17 +559,11 @@ func (cs *openAIChatSession) SendStreaming(ctx context.Context, contents ...any)
 
 		// Update conversation history with the complete message
 		if lastResponseChunk != nil {
-			completeMessage := openai.ChatCompletionMessage{
+			cs.appendReply(openai.ChatCompletionMessage{
 				Content:   currentContent.String(),
 				Role:      "assistant",
 				ToolCalls: currentToolCalls,
-			}
-
-			// Append the full assistant response to history
-			cs.history = append(cs.history, completeMessage.ToParam())
-			klog.V(2).InfoS("Added complete assistant message to history",
-				"content_present", completeMessage.Content != "",
-				"tool_calls", len(completeMessage.ToolCalls))
+			})
 		}
 
 		// The usage chunk has no choices and so was not yielded above. Only this last
@@ -575,14 +599,39 @@ func (cs *openAIChatSession) replyOptions() []option.RequestOption {
 }
 
 // refusesStreamOptions reports whether err is an endpoint's 400 or 422 to the
-// stream_options field, which older OpenAI-compatible servers do not know.
+// stream_options field, which older OpenAI-compatible servers do not know: the error
+// names the field as its param, or its message names it as a field it does not take.
+// A refusal that merely quotes the request (a content filter echoing the body) is not.
 func refusesStreamOptions(err error) bool {
 	var apiErr *openai.Error
 	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusBadRequest && apiErr.StatusCode != http.StatusUnprocessableEntity {
 		return false
 	}
-	return apiErr.Param == "stream_options" ||
-		strings.Contains(strings.ToLower(apiErr.Message+" "+apiErr.RawJSON()), "stream_options")
+	if apiErr.Param == "stream_options" {
+		return true
+	}
+	msg := apiErr.Message
+	if msg == "" {
+		msg = apiErr.RawJSON()
+	}
+	return RefusesField(msg, "stream_options")
+}
+
+// RefusesField reports whether an error message names field as a parameter the server
+// does not accept ("unrecognized request argument", "extra inputs are not permitted",
+// "unknown field", ...), as opposed to a message that only quotes the request.
+func RefusesField(msg, field string) bool {
+	m := strings.ToLower(msg)
+	if !strings.Contains(m, field) {
+		return false
+	}
+	for _, w := range []string{"unrecognized", "unknown", "unsupported", "not supported", "extra", "not permitted",
+		"not allowed", "unexpected", "additional propert", "invalid field", "no such"} {
+		if strings.Contains(m, w) {
+			return true
+		}
+	}
+	return false
 }
 
 // openAIStreamErrorPrefix starts openai-go's error for an error event sent after the
@@ -604,7 +653,12 @@ func openAIStreamError(err error) error {
 		Type    string `json:"type"`
 		Code    any    `json:"code"`
 	}
-	_ = json.Unmarshal([]byte(strings.TrimPrefix(err.Error(), openAIStreamErrorPrefix)), &ev)
+	// The event's error is an object, or a plain string ({"error":"..."}), which
+	// openai-go passes on unquoted.
+	rest := strings.TrimPrefix(err.Error(), openAIStreamErrorPrefix)
+	if json.Unmarshal([]byte(rest), &ev) != nil {
+		ev.Message = rest
+	}
 	code := fmt.Sprint(ev.Code)
 	if ev.Code == nil {
 		code = ""
@@ -623,8 +677,12 @@ func streamErrorStatus(typ, code string) int {
 		switch v {
 		case "rate_limit_exceeded", "rate_limit_error", "insufficient_quota", "tokens", "requests":
 			return http.StatusTooManyRequests
-		case "overloaded_error", "service_unavailable", "server_overloaded":
+		case "overloaded_error": // Anthropic's overload, which it answers with 529 before a stream
+			return 529
+		case "service_unavailable", "server_overloaded":
 			return http.StatusServiceUnavailable
+		case "billing_error":
+			return http.StatusPaymentRequired
 		case "server_error", "api_error", "internal_error":
 			return http.StatusInternalServerError
 		case "timeout", "timeout_error":
@@ -1062,7 +1120,20 @@ func (cs *openAIChatSession) addContents(contents []any) error {
 			cs.history = append(h, cs.history[k+1:]...)
 		}
 	}
-	return cs.addContentsToHistory(contents)
+	// Tool results go first: a tool message must follow the assistant message whose
+	// call it answers, so a user message cannot come between them.
+	ordered := make([]any, 0, len(contents))
+	for _, c := range contents {
+		if _, ok := c.(FunctionCallResult); ok {
+			ordered = append(ordered, c)
+		}
+	}
+	for _, c := range contents {
+		if _, ok := c.(FunctionCallResult); !ok {
+			ordered = append(ordered, c)
+		}
+	}
+	return cs.addContentsToHistory(ordered)
 }
 
 // addContentsToHistory processes and appends user messages to chat history

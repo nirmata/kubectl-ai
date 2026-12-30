@@ -36,8 +36,9 @@ func writeStatus(w http.ResponseWriter, status int, body string) {
 	fmt.Fprint(w, body)
 }
 
-// A request RetryChat retries sends its input once: the failed attempt's input is
-// taken out of the history again, for a user message and for tool results.
+// A request RetryChat retries sends its input once: the failed attempt's input stays
+// in the history and the retry does not add it again, for a user message and for tool
+// results.
 func TestOpenAIRetryDoesNotRepeatTheInput(t *testing.T) {
 	for _, streaming := range []bool{false, true} {
 		t.Run(fmt.Sprintf("streaming=%v", streaming), func(t *testing.T) {
@@ -245,7 +246,8 @@ func TestOpenAIStreamErrorEvent(t *testing.T) {
 		status int
 	}{
 		{`{"error":{"message":"slow down","type":"rate_limit_exceeded"}}`, http.StatusTooManyRequests},
-		{`{"error":{"message":"busy","type":"overloaded_error"}}`, http.StatusServiceUnavailable},
+		{`{"error":{"message":"busy","type":"overloaded_error"}}`, 529},
+		{`{"error":{"message":"busy","type":"service_unavailable"}}`, http.StatusServiceUnavailable},
 		{`{"error":{"message":"too long","type":"invalid_request_error","code":"context_length_exceeded"}}`, http.StatusBadRequest},
 		{`{"error":{"message":"odd","code":503}}`, http.StatusServiceUnavailable},
 		{`{"error":{"message":"what"}}`, http.StatusBadGateway},
@@ -305,8 +307,192 @@ func TestAnthropicStreamErrorEventStatus(t *testing.T) {
 	it, err := chat.SendStreaming(context.Background(), "hi")
 	e := drain(t, it, err)
 	var apiErr *APIError
-	if !errors.As(e, &apiErr) || apiErr.StatusCode != http.StatusServiceUnavailable || apiErr.Message != "Overloaded" ||
+	if !errors.As(e, &apiErr) || apiErr.StatusCode != 529 || apiErr.Message != "Overloaded" ||
 		!strings.Contains(e.Error(), "overloaded_error") {
-		t.Fatalf("err %v; want an APIError 503 that names overloaded_error", e)
+		t.Fatalf("err %v; want an APIError 529 (as before a stream) that names overloaded_error", e)
+	}
+}
+
+func drainOpenAI(t *testing.T, it ChatResponseIterator, err error) error {
+	t.Helper()
+	if err != nil {
+		return err
+	}
+	var last error
+	for _, e := range it {
+		if e != nil {
+			last = e
+		}
+	}
+	return last
+}
+
+const delCall = `{"id":"c1","object":"chat.completion","model":"m","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"del","arguments":"{}"}}]}}]}`
+
+// A stream that fails after it began keeps the turn's input: the tool result of a call
+// that already ran is still there for the next turn, and a resend of the same result
+// is not added twice. Its partial reply is not kept.
+func TestOpenAIMidStreamFailureKeepsTheInput(t *testing.T) {
+	result := FunctionCallResult{ID: "call_1", Name: "del", Result: map[string]any{"deleted": true}}
+	for _, tc := range []struct {
+		name string
+		next any
+		want string
+	}{
+		{"next turn", "did it work?", `system:sys|user:delete pod x|assistant call(call_1 del {})|tool:{"deleted":true} for(call_1)|user:did it work?`},
+		{"resend", result, `system:sys|user:delete pod x|assistant call(call_1 del {})|tool:{"deleted":true} for(call_1)`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := newChatServer(t, func(w http.ResponseWriter, _ *http.Request, n int) {
+				switch n {
+				case 1:
+					w.Header().Set("Content-Type", "application/json")
+					fmt.Fprint(w, delCall)
+				case 2:
+					w.Header().Set("Content-Type", "text/event-stream")
+					writeChunk(w, textChunk("Deleted"))
+					writeChunk(w, `{"error":{"message":"boom","type":"server_error"}}`)
+				default:
+					w.Header().Set("Content-Type", "text/event-stream")
+					writeChunk(w, textChunk("ok"))
+					writeChunk(w, "[DONE]")
+				}
+			})
+			chat := newTestOpenAIClient(t, srv.URL).StartChat("sys", "m")
+			if _, err := chat.Send(context.Background(), "delete pod x"); err != nil {
+				t.Fatal(err)
+			}
+			it, err := chat.SendStreaming(context.Background(), result)
+			if e := drainOpenAI(t, it, err); e == nil {
+				t.Fatal("the failing stream reported no error")
+			}
+			it, err = chat.SendStreaming(context.Background(), tc.next)
+			if e := drainOpenAI(t, it, err); e != nil {
+				t.Fatal(e)
+			}
+			if got := strings.Join(messageShape(t, srv.body(t, 2)), "|"); got != tc.want {
+				t.Errorf("next request sent\n%s\nwant\n%s", got, tc.want)
+			}
+		})
+	}
+}
+
+// A reply with neither text nor tool calls (a stream cut by its length limit before any
+// content, or an empty completion) is not kept: the API refuses such an assistant
+// message, and every later turn would fail.
+func TestOpenAIEmptyReplyNotKept(t *testing.T) {
+	for _, streaming := range []bool{false, true} {
+		t.Run(fmt.Sprintf("streaming=%v", streaming), func(t *testing.T) {
+			srv := newChatServer(t, func(w http.ResponseWriter, _ *http.Request, n int) {
+				switch {
+				case n == 1 && streaming:
+					w.Header().Set("Content-Type", "text/event-stream")
+					writeChunk(w, `{"id":"c1","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":"length"}]}`)
+					writeChunk(w, "[DONE]")
+				case n == 1:
+					writeCompletion(w, "")
+				default:
+					writeCompletion(w, "ok")
+				}
+			})
+			chat := newTestOpenAIClient(t, srv.URL).StartChat("sys", "m")
+			if streaming {
+				it, err := chat.SendStreaming(context.Background(), "a")
+				if e := drainOpenAI(t, it, err); e != nil {
+					t.Fatal(e)
+				}
+			} else if _, err := chat.Send(context.Background(), "a"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := chat.Send(context.Background(), "b"); err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Join(messageShape(t, srv.body(t, 1)), "|"); got != "system:sys|user:a|user:b" {
+				t.Errorf("next request sent %s", got)
+			}
+		})
+	}
+}
+
+// An error event whose error is a plain string keeps that string as the message.
+func TestOpenAIStreamErrorEventString(t *testing.T) {
+	srv := newChatServer(t, func(w http.ResponseWriter, _ *http.Request, _ int) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		writeChunk(w, textChunk("partial"))
+		writeChunk(w, `{"error":"upstream model crashed"}`)
+	})
+	it, err := newTestOpenAIClient(t, srv.URL).StartChat("", "m").SendStreaming(context.Background(), "hi")
+	e := drainOpenAI(t, it, err)
+	var apiErr *APIError
+	if !errors.As(e, &apiErr) || apiErr.StatusCode != http.StatusBadGateway || apiErr.Message != "upstream model crashed" {
+		t.Fatalf("err %v; want an APIError 502 with the event's message", e)
+	}
+}
+
+// A 400 that only quotes stream_options (a content filter echoing the request) is not
+// a refusal of the field: it is not resent, and later turns still ask for usage.
+func TestOpenAIStreamOptionsQuotedNotRefused(t *testing.T) {
+	srv := newChatServer(t, func(w http.ResponseWriter, _ *http.Request, n int) {
+		if n == 1 {
+			writeStatus(w, http.StatusBadRequest, `{"error":{"message":"Request blocked by content policy: {\"stream_options\":{\"include_usage\":true},\"messages\":[...]}","type":"invalid_request_error"}}`)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		writeChunk(w, textChunk("hi"))
+		writeChunk(w, "[DONE]")
+	})
+	chat := newTestOpenAIClient(t, srv.URL).StartChat("", "m")
+	it, err := chat.SendStreaming(context.Background(), "blocked")
+	var apiErr *APIError
+	if e := drainOpenAI(t, it, err); !errors.As(e, &apiErr) || apiErr.StatusCode != http.StatusBadRequest {
+		t.Fatalf("err %v; want the 400", e)
+	}
+	if n := srv.requests.Load(); n != 1 {
+		t.Fatalf("the refused request was sent %d times, want once", n)
+	}
+	it, err = chat.SendStreaming(context.Background(), "next")
+	if e := drainOpenAI(t, it, err); e != nil {
+		t.Fatal(e)
+	}
+	if _, ok := srv.body(t, 1)["stream_options"]; !ok {
+		t.Error("the next turn stopped asking for usage")
+	}
+}
+
+// Tool results given with text go first, right after the calls they answer.
+func TestOpenAIResultsBeforeText(t *testing.T) {
+	srv := newChatServer(t, func(w http.ResponseWriter, _ *http.Request, n int) {
+		if n == 1 {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, delCall)
+			return
+		}
+		writeCompletion(w, "ok")
+	})
+	chat := newTestOpenAIClient(t, srv.URL).StartChat("", "m")
+	if _, err := chat.Send(context.Background(), "delete pod x"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := chat.Send(context.Background(), "also this", FunctionCallResult{ID: "call_1", Name: "del", Result: map[string]any{"ok": true}}); err != nil {
+		t.Fatal(err)
+	}
+	want := `user:delete pod x|assistant call(call_1 del {})|tool:{"ok":true} for(call_1)|user:also this`
+	if got := strings.Join(messageShape(t, srv.body(t, 1)), "|"); got != want {
+		t.Errorf("sent\n%s\nwant\n%s", got, want)
+	}
+}
+
+// RefusesField tells a server's refusal of a field from a message that quotes it.
+func TestRefusesField(t *testing.T) {
+	for msg, want := range map[string]bool{
+		"Unrecognized request argument supplied: stream_options": true,
+		"stream_options: Extra inputs are not permitted":         true,
+		"Unknown parameter: 'stream_options'.":                   true,
+		"blocked: {\"stream_options\":{}}":                       false,
+		"rate limited":                                           false,
+	} {
+		if got := RefusesField(msg, "stream_options"); got != want {
+			t.Errorf("RefusesField(%q) = %v; want %v", msg, got, want)
+		}
 	}
 }
