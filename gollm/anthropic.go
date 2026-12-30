@@ -1173,7 +1173,10 @@ func (c *anthropicChat) SendStreaming(ctx context.Context, contents ...any) (Cha
 				yield(finalResponse, nil)
 			case "error":
 				// e.g. overloaded_error mid-stream: the output is incomplete, so commit nothing.
-				yield(nil, fmt.Errorf("stream error: %s: %s", event.Error.Type, event.Error.Message))
+				// An *APIError with the status the error type stands for, so callers classify
+				// it as the same error before the stream began.
+				yield(nil, NewAPIError(streamErrorStatus(event.Error.Type, ""), event.Error.Message,
+					fmt.Errorf("stream error: %s", event.Error.Type)))
 				return
 			default:
 				klog.V(2).Infof("Unhandled event type: %s", event.Type)

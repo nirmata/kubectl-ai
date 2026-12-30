@@ -40,8 +40,10 @@ type openAITurn struct {
 // all answered by the tool messages right after it, and a tool message that answers
 // no such call. So the model's text and tool calls of one turn become one assistant
 // message, a call with no result is dropped (and an assistant message left with
-// nothing), and a result with no call is dropped. Messages of other types, or that
-// cannot be read, are skipped.
+// nothing), and a result with no call is dropped. The calls of the conversation's
+// last assistant turn are kept: their results may be the next Send's input, and Send
+// drops the ones its input does not answer. Messages of other types, or that cannot
+// be read, are skipped.
 func openAIHistory(messages []*api.Message) []openai.ChatCompletionMessageParamUnion {
 	var turns []openAITurn
 	// assistant is the index in turns of the assistant message still taking text or
@@ -68,8 +70,11 @@ func openAIHistory(messages []*api.Message) []openai.ChatCompletionMessageParamU
 				klog.V(2).Infof("openAIHistory: skipping message %d: no model text", i+1)
 				continue
 			}
-			if assistant >= 0 && len(turns[assistant].calls) == 0 {
-				turns[assistant].text += "\n" + text
+			if assistant >= 0 { // text and calls of one turn are one message, in any order
+				if turns[assistant].text != "" {
+					turns[assistant].text += "\n"
+				}
+				turns[assistant].text += text
 				continue
 			}
 			turns = append(turns, openAITurn{role: "assistant", text: text})
@@ -125,9 +130,13 @@ func openAIMessagesFromTurns(turns []openAITurn) []openai.ChatCompletionMessageP
 					order = append(order, turns[j].callID)
 				}
 			}
+			// The last assistant turn may stop at a call whose result is still to come
+			// (resumed for an approval): its calls are kept, and the next Send drops
+			// those it does not answer.
+			pending := j == len(turns)
 			var calls []openai.ChatCompletionMessageToolCallParam
 			for _, c := range t.calls {
-				if _, ok := results[c.ID]; ok {
+				if _, ok := results[c.ID]; ok || pending {
 					calls = append(calls, c)
 				} else {
 					klog.V(2).Infof("openAIHistory: dropping tool call %q (%s) with no result", c.ID, c.Function.Name)

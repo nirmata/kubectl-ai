@@ -135,7 +135,8 @@ func TestOpenAIInitializeRestoresHistory(t *testing.T) {
 	history := []*api.Message{
 		{Source: api.MessageSourceUser, Type: api.MessageTypeText, Payload: "list the policies"},
 		{Source: api.MessageSourceModel, Type: api.MessageTypeText, Payload: "Let me look."},
-		// Two calls of one turn, in the three payload shapes the stores use.
+		// Two calls of one turn, in two of the payload shapes the stores use (see
+		// TestOpenAIToolCallPayloadShapes for the others).
 		{Source: api.MessageSourceModel, Type: api.MessageTypeToolCallRequest, Payload: map[string]any{
 			"id": "call_1", "name": "list_policies", "arguments": map[string]any{"namespace": "default"},
 		}},
@@ -343,7 +344,7 @@ func TestOpenAIStreamIdleTimeout(t *testing.T) {
 }
 
 // An error status reaches the caller as an *APIError with that status, after one
-// request: openai-go does not retry under RetryChat.
+// request: the chat calls turn openai-go's own retries off, as RetryChat retries them.
 func TestOpenAIErrorsCarryTheStatus(t *testing.T) {
 	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden, http.StatusTooManyRequests, http.StatusBadGateway} {
 		for _, streaming := range []bool{false, true} {
@@ -378,7 +379,10 @@ func TestOpenAIErrorsCarryTheStatus(t *testing.T) {
 
 // The journal never records credential headers.
 func TestJournalRedactsCredentials(t *testing.T) {
-	srv := newChatServer(t, func(w http.ResponseWriter, _ *http.Request, _ int) { writeCompletion(w, "ok") })
+	srv := newChatServer(t, func(w http.ResponseWriter, _ *http.Request, _ int) {
+		w.Header().Set("Set-Cookie", "session=planted-cookie")
+		writeCompletion(w, "ok")
+	})
 	rec := &eventRecorder{}
 	ctx := journal.ContextWithRecorder(context.Background(), rec)
 	c, err := NewOpenAIClient(ctx, ClientOptions{APIKey: "sk-planted-secret", BaseURL: srv.URL})
@@ -388,6 +392,8 @@ func TestJournalRedactsCredentials(t *testing.T) {
 	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/chat/completions", strings.NewReader(`{}`))
 	req.Header.Set("Api-Key", "planted-key")
 	req.Header.Set("Authorization", "Bearer sk-planted-secret")
+	req.Header.Set("X-Goog-Api-Key", "planted-goog")
+	req.Header.Set("X-Amz-Security-Token", "planted-amz")
 	resp, err := c.replyHTTP.Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -397,8 +403,12 @@ func TestJournalRedactsCredentials(t *testing.T) {
 		t.Fatal(err)
 	}
 	all := rec.requests()
-	if strings.Contains(all, "planted") || !strings.Contains(all, "Authorization: REDACTED") || !strings.Contains(all, "Api-Key: REDACTED") {
+	if strings.Contains(all, "planted") || !strings.Contains(all, "Authorization: REDACTED") || !strings.Contains(all, "Api-Key: REDACTED") ||
+		!strings.Contains(all, "X-Goog-Api-Key: REDACTED") || !strings.Contains(all, "X-Amz-Security-Token: REDACTED") {
 		t.Fatalf("journal request dumps:\n%s", all)
+	}
+	if h := rec.collect(journal.ActionHTTPResponse, "headers"); strings.Contains(h, "planted") || !strings.Contains(h, "REDACTED") {
+		t.Fatalf("journal response headers:\n%s", h)
 	}
 }
 

@@ -103,7 +103,7 @@ func writeResponseEvent(ctx context.Context, recorder journal.Recorder, resp *ht
 		Action: journal.ActionHTTPResponse,
 		Payload: map[string]any{
 			"status":  resp.Status,
-			"headers": resp.Header,
+			"headers": redactResponseHeaders(resp.Header),
 			"body":    string(body),
 		},
 	})
@@ -142,7 +142,18 @@ func (b *journalStreamBody) Close() error {
 }
 
 // journalCredentialHeaders are the request headers whose values are never recorded.
-var journalCredentialHeaders = []string{"authorization", "proxy-authorization", "api-key", "x-api-key", "cookie"}
+var journalCredentialHeaders = []string{"authorization", "proxy-authorization", "api-key", "x-api-key", "x-goog-api-key",
+	"x-amz-security-token", "cookie"}
+
+// redactResponseHeaders returns h with the values of Set-Cookie replaced; h is not changed.
+func redactResponseHeaders(h http.Header) http.Header {
+	if len(h.Values("Set-Cookie")) == 0 {
+		return h
+	}
+	out := h.Clone()
+	out["Set-Cookie"] = []string{"REDACTED"}
+	return out
+}
 
 // redactRequestDump replaces the values of credential headers in a request dump.
 func redactRequestDump(dump string) string {

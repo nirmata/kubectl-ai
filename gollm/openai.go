@@ -21,6 +21,8 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -94,9 +96,10 @@ func NewOpenAIClient(ctx context.Context, opts ClientOptions) (*OpenAIClient, er
 		return nil, errors.New("OpenAI API key not found. Set via OPENAI_API_KEY env var or WithAPIKey")
 	}
 
-	// Set options for client creation. openai-go's own retries are off: chats are
-	// retried by RetryChat, which would otherwise repeat each of openai-go's attempts.
-	options := []option.RequestOption{option.WithAPIKey(apiKey), option.WithMaxRetries(0)}
+	// Set options for client creation. openai-go's own retries stay on for the calls
+	// RetryChat does not wrap (completions, model lists, the Responses API); the chat
+	// completion calls turn them off per request (replyOptions).
+	options := []option.RequestOption{option.WithAPIKey(apiKey)}
 
 	// Check for custom endpoint or API base URL:
 	// WithBaseURL > OPENAI_ENDPOINT > OPENAI_API_BASE
@@ -269,6 +272,7 @@ type openAIChatSession struct {
 	model               string
 	functionDefinitions []*FunctionDefinition            // Stored in gollm format
 	tools               []openai.ChatCompletionToolParam // Stored in OpenAI format
+	noStreamUsage       bool                             // the endpoint refused stream_options once
 }
 
 // Ensure openAIChatSession implements the Chat interface.
@@ -306,8 +310,11 @@ func (cs *openAIChatSession) SetFunctionDefinitions(defs []*FunctionDefinition) 
 func (cs *openAIChatSession) Send(ctx context.Context, contents ...any) (ChatResponse, error) {
 	klog.V(1).InfoS("openAIChatSession.Send called", "model", cs.model, "history_len", len(cs.history))
 
-	// Process and append messages to history
-	if err := cs.addContentsToHistory(contents); err != nil {
+	// Process and append messages to history. A failed request takes them out again,
+	// so that RetryChat's next attempt does not send them twice.
+	before := cs.history
+	if err := cs.addContents(contents); err != nil {
+		cs.history = before
 		return nil, err
 	}
 
@@ -327,6 +334,7 @@ func (cs *openAIChatSession) Send(ctx context.Context, contents ...any) (ChatRes
 	defer cancel()
 	completion, err := cs.client.Chat.Completions.New(ctx, chatReq, cs.replyOptions()...)
 	if err != nil {
+		cs.history = before
 		// The error text can carry the endpoint and the response body.
 		klog.V(4).Infof("OpenAI ChatCompletion API error: %v", err)
 		return nil, openAIError("OpenAI chat completion failed", err)
@@ -335,6 +343,7 @@ func (cs *openAIChatSession) Send(ctx context.Context, contents ...any) (ChatRes
 
 	// Process the response
 	if len(completion.Choices) == 0 {
+		cs.history = before
 		klog.Warning("Received response with no choices from OpenAI")
 		return nil, errors.New("received empty response from OpenAI (no choices)")
 	}
@@ -357,9 +366,17 @@ func (cs *openAIChatSession) Send(ctx context.Context, contents ...any) (ChatRes
 func (cs *openAIChatSession) SendStreaming(ctx context.Context, contents ...any) (ChatResponseIterator, error) {
 	klog.V(1).InfoS("Starting OpenAI streaming request", "model", cs.model)
 
-	// Process and append messages to history
-	if err := cs.addContentsToHistory(contents); err != nil {
+	// Process and append messages to history; a failed request takes them out again.
+	before := cs.history
+	if err := cs.addContents(contents); err != nil {
+		cs.history = before
 		return nil, err
+	}
+	sent := len(cs.history)
+	rollback := func() {
+		if len(cs.history) == sent { // nothing was added since this request
+			cs.history = before
+		}
 	}
 
 	// Prepare and send API request
@@ -371,7 +388,10 @@ func (cs *openAIChatSession) SendStreaming(ctx context.Context, contents ...any)
 		chatReq.Tools = cs.tools
 	}
 	// Ask for the token usage of the whole reply; it comes in a last chunk with no choices.
-	chatReq.StreamOptions = openai.ChatCompletionStreamOptionsParam{IncludeUsage: openai.Bool(true)}
+	// An endpoint that refuses the field is asked once more without it, and not again.
+	if !cs.noStreamUsage {
+		chatReq.StreamOptions = openai.ChatCompletionStreamOptionsParam{IncludeUsage: openai.Bool(true)}
+	}
 
 	// Start the OpenAI streaming request
 	klog.V(1).InfoS("Sending streaming request to OpenAI API",
@@ -390,10 +410,19 @@ func (cs *openAIChatSession) SendStreaming(ctx context.Context, contents ...any)
 	ctx, cancel := context.WithCancelCause(ctx)
 	idle := time.AfterFunc(idleFor, func() { cancel(errOpenAIStreamIdle) })
 	stream := cs.client.Chat.Completions.NewStreaming(ctx, chatReq, cs.replyOptions()...)
+	if err := stream.Err(); err != nil && !cs.noStreamUsage && refusesStreamOptions(err) {
+		stream.Close()
+		cs.noStreamUsage = true
+		klog.Warning("OpenAI endpoint refused stream_options; streaming without token usage")
+		chatReq.StreamOptions = openai.ChatCompletionStreamOptionsParam{}
+		idle.Reset(idleFor)
+		stream = cs.client.Chat.Completions.NewStreaming(ctx, chatReq, cs.replyOptions()...)
+	}
 	if err := stream.Err(); err != nil {
 		idle.Stop()
 		defer cancel(nil)
 		stream.Close()
+		rollback()
 		klog.V(4).Infof("Error starting OpenAI stream: %v", err)
 		return nil, openAIError("OpenAI streaming error", streamCause(ctx, err))
 	}
@@ -411,11 +440,19 @@ func (cs *openAIChatSession) SendStreaming(ctx context.Context, contents ...any)
 		var lastResponseChunk *openAIChatStreamResponse
 		var currentContent strings.Builder
 		var currentToolCalls []openai.ChatCompletionMessageToolCall
+		// usage is the last usage a chunk carried: OpenAI sends it once, in a last chunk
+		// with no choices; a server that sends running totals on every chunk ends with
+		// the total. The accumulator adds the chunks' usage up, which would count such
+		// a server's tokens many times.
+		var usage openai.CompletionUsage
 
 		// Process stream chunks
 		for stream.Next() {
 			idle.Reset(idleFor)
 			chunk := stream.Current()
+			if chunk.Usage.TotalTokens > 0 {
+				usage = chunk.Usage
+			}
 
 			// Update the accumulator with the new chunk
 			acc.AddChunk(chunk)
@@ -482,9 +519,10 @@ func (cs *openAIChatSession) SendStreaming(ctx context.Context, contents ...any)
 
 		// Check for errors after streaming completes
 		if err := stream.Err(); err != nil {
+			rollback()
 			// The error text can carry the endpoint and the response body.
 			klog.V(4).Infof("Error in OpenAI streaming: %v", err)
-			yield(nil, openAIError("OpenAI streaming error", streamCause(ctx, err)))
+			yield(nil, openAIStreamError(streamCause(ctx, err)))
 			return
 		}
 		idle.Stop()
@@ -504,9 +542,10 @@ func (cs *openAIChatSession) SendStreaming(ctx context.Context, contents ...any)
 				"tool_calls", len(completeMessage.ToolCalls))
 		}
 
-		// The usage chunk has no choices and so was not yielded above.
-		if acc.Usage.TotalTokens > 0 {
-			yield(&openAIChatStreamResponse{accumulator: acc}, nil)
+		// The usage chunk has no choices and so was not yielded above. Only this last
+		// response reports usage, so a caller that adds up every response counts it once.
+		if usage.TotalTokens > 0 {
+			yield(&openAIChatStreamResponse{accumulator: acc, usage: &usage}, nil)
 		}
 	}, nil
 }
@@ -524,12 +563,85 @@ func streamCause(ctx context.Context, err error) error {
 	return err
 }
 
-// replyOptions sends a chat request through the client without a total timeout.
+// replyOptions sends a chat request through the client without a total timeout and
+// without openai-go's own retries: RetryChat retries chats, and would otherwise repeat
+// each of openai-go's attempts.
 func (cs *openAIChatSession) replyOptions() []option.RequestOption {
-	if cs.replyHTTP == nil {
-		return nil
+	opts := []option.RequestOption{option.WithMaxRetries(0)}
+	if cs.replyHTTP != nil {
+		opts = append(opts, option.WithHTTPClient(cs.replyHTTP))
 	}
-	return []option.RequestOption{option.WithHTTPClient(cs.replyHTTP)}
+	return opts
+}
+
+// refusesStreamOptions reports whether err is an endpoint's 400 or 422 to the
+// stream_options field, which older OpenAI-compatible servers do not know.
+func refusesStreamOptions(err error) bool {
+	var apiErr *openai.Error
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusBadRequest && apiErr.StatusCode != http.StatusUnprocessableEntity {
+		return false
+	}
+	return apiErr.Param == "stream_options" ||
+		strings.Contains(strings.ToLower(apiErr.Message+" "+apiErr.RawJSON()), "stream_options")
+}
+
+// openAIStreamErrorPrefix starts openai-go's error for an error event sent after the
+// stream began; the rest is the event's error object.
+const openAIStreamErrorPrefix = "received error while streaming: "
+
+// openAIStreamError is openAIError for an error that ended a started stream. An error
+// event in the stream becomes an *APIError with the status its type or code stands
+// for (502 when it names none), and the event's message, so that callers classify it
+// as they would the same error before the stream began.
+func openAIStreamError(err error) error {
+	const what = "OpenAI streaming error"
+	var apiErr *openai.Error
+	if errors.As(err, &apiErr) || !strings.HasPrefix(err.Error(), openAIStreamErrorPrefix) {
+		return openAIError(what, err)
+	}
+	var ev struct {
+		Message string `json:"message"`
+		Type    string `json:"type"`
+		Code    any    `json:"code"`
+	}
+	_ = json.Unmarshal([]byte(strings.TrimPrefix(err.Error(), openAIStreamErrorPrefix)), &ev)
+	code := fmt.Sprint(ev.Code)
+	if ev.Code == nil {
+		code = ""
+	}
+	return NewAPIError(streamErrorStatus(ev.Type, code), ev.Message,
+		fmt.Errorf("%s: error event in the stream (type %q, code %q)", what, ev.Type, code))
+}
+
+// streamErrorStatus is the HTTP status an error event's type or code stands for, in
+// the OpenAI and Anthropic error vocabularies; a numeric code is taken as the status.
+func streamErrorStatus(typ, code string) int {
+	if n, err := strconv.Atoi(code); err == nil && n >= 400 && n <= 599 {
+		return n
+	}
+	for _, v := range []string{code, typ} {
+		switch v {
+		case "rate_limit_exceeded", "rate_limit_error", "insufficient_quota", "tokens", "requests":
+			return http.StatusTooManyRequests
+		case "overloaded_error", "service_unavailable", "server_overloaded":
+			return http.StatusServiceUnavailable
+		case "server_error", "api_error", "internal_error":
+			return http.StatusInternalServerError
+		case "timeout", "timeout_error":
+			return http.StatusGatewayTimeout
+		case "invalid_request_error", "context_length_exceeded", "invalid_prompt":
+			return http.StatusBadRequest
+		case "authentication_error", "invalid_api_key":
+			return http.StatusUnauthorized
+		case "permission_error":
+			return http.StatusForbidden
+		case "not_found_error", "model_not_found":
+			return http.StatusNotFound
+		case "request_too_large":
+			return http.StatusRequestEntityTooLarge
+		}
+	}
+	return http.StatusBadGateway
 }
 
 // openAIError returns err as an *APIError with the HTTP status when the API answered
@@ -652,6 +764,7 @@ type openAIChatStreamResponse struct {
 	accumulator openai.ChatCompletionAccumulator
 	content     string
 	toolCalls   []openai.ChatCompletionMessageToolCall
+	usage       *openai.CompletionUsage // the reply's usage, on the last response only
 }
 
 // Update Candidates() to use accumulated content
@@ -701,10 +814,11 @@ func (c *openAIStreamCandidate) Parts() []Part {
 	return parts
 }
 
-// Add UsageMetadata implementation
+// UsageMetadata returns the reply's token usage on the stream's last response, and
+// nil on the others.
 func (r *openAIChatStreamResponse) UsageMetadata() any {
-	if r.accumulator.Usage.TotalTokens > 0 {
-		return r.accumulator.Usage
+	if r.usage != nil {
+		return *r.usage
 	}
 	return nil
 }
@@ -905,6 +1019,50 @@ func (cs *openAIChatSession) convertSchemaToBytes(schema *Schema, functionName s
 // newOpenAIClientFactory is the factory function for creating OpenAI clients.
 func newOpenAIClientFactory(ctx context.Context, opts ClientOptions) (Client, error) {
 	return NewOpenAIClient(ctx, opts)
+}
+
+// addContents settles the tool calls the history ends with, then appends contents.
+// The API refuses an assistant message whose tool calls are not all answered by the
+// tool messages right after it, so calls that contents does not answer (a resumed
+// conversation that stopped at a call, or a caller that answers with text) are taken
+// out of that message, and the message too if nothing is left. The history is
+// replaced, not changed in place, so a caller holding the old slice can restore it.
+func (cs *openAIChatSession) addContents(contents []any) error {
+	// k is the last message that is not a tool result: the calls it makes are answered
+	// by the tool messages after it and by the results in contents, or not at all.
+	k := len(cs.history) - 1
+	for k >= 0 && cs.history[k].OfTool != nil {
+		k--
+	}
+	if k >= 0 && cs.history[k].OfAssistant != nil && len(cs.history[k].OfAssistant.ToolCalls) > 0 {
+		answered := map[string]bool{}
+		for _, m := range cs.history[k+1:] {
+			answered[m.OfTool.ToolCallID] = true
+		}
+		for _, c := range contents {
+			if r, ok := c.(FunctionCallResult); ok {
+				answered[r.ID] = true
+			}
+		}
+		last := *cs.history[k].OfAssistant
+		var calls []openai.ChatCompletionMessageToolCallParam
+		for _, c := range last.ToolCalls {
+			if answered[c.ID] {
+				calls = append(calls, c)
+			} else {
+				klog.V(2).Infof("OpenAI chat: dropping tool call %q (%s), which this turn does not answer", c.ID, c.Function.Name)
+			}
+		}
+		if len(calls) < len(last.ToolCalls) {
+			h := slices.Clone(cs.history[:k])
+			last.ToolCalls = calls
+			if len(calls) > 0 || last.Content.OfString.Valid() && last.Content.OfString.Value != "" || len(last.Content.OfArrayOfContentParts) > 0 {
+				h = append(h, openai.ChatCompletionMessageParamUnion{OfAssistant: &last})
+			}
+			cs.history = append(h, cs.history[k+1:]...)
+		}
+	}
+	return cs.addContentsToHistory(contents)
 }
 
 // addContentsToHistory processes and appends user messages to chat history
