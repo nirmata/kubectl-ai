@@ -525,3 +525,70 @@ func TestAnthropicDefaultModel(t *testing.T) {
 		t.Fatalf("ListModels fallback=%v err=%v, want first %q", models, err, want)
 	}
 }
+
+// A whole stream whose body stays open after message_stop is cut without a timeout
+// cause: a transport that reads the request's cause does not take it for a call that
+// timed out.
+func TestAnthropicStreamDrainIsNotATimeout(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		_, _ = io.WriteString(w, sse(textBlk, textDelta, evStop0, msgDelta("end_turn"), evMsgStop))
+		w.(http.Flusher).Flush()
+		select {
+		case <-r.Context().Done():
+		case <-time.After(3 * time.Second):
+		}
+	}))
+	t.Cleanup(srv.Close)
+	populateEnv(t, "anthropic", srv.URL)
+	chat := newTestChat(t)
+	causes := make(chan error, 1)
+	sc := chat.(*anthropicChat).client.streamClient
+	base := sc.Transport
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	sc.Transport = causeTransport{base, causes}
+	it, err := chat.SendStreaming(context.Background(), "hi")
+	if e := drain(t, it, err); e != nil {
+		t.Fatal(e)
+	}
+	select {
+	case cause := <-causes:
+		if errors.Is(cause, context.DeadlineExceeded) {
+			t.Fatalf("the drained body's cause is %v, a timeout", cause)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the body held open was not cut")
+	}
+}
+
+// causeTransport sends the request context's cause when its response body fails a read.
+type causeTransport struct {
+	http.RoundTripper
+	causes chan<- error
+}
+
+func (c causeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := c.RoundTripper.RoundTrip(req)
+	if err == nil {
+		resp.Body = &causeBody{ReadCloser: resp.Body, ctx: req.Context(), causes: c.causes}
+	}
+	return resp, err
+}
+
+type causeBody struct {
+	io.ReadCloser
+	ctx    context.Context
+	causes chan<- error
+	sent   bool
+}
+
+func (b *causeBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil && err != io.EOF && !b.sent {
+		b.sent = true
+		b.causes <- context.Cause(b.ctx)
+	}
+	return n, err
+}

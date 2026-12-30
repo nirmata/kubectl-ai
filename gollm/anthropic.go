@@ -142,7 +142,7 @@ func NewAnthropicClient(ctx context.Context, opts ClientOptions) (*AnthropicClie
 		return nil, err
 	}
 	if baseURL != nil {
-		klog.V(1).Infof("Using Anthropic base URL from ClientOptions.BaseURL: %s", baseURL)
+		klog.V(4).Infof("Using Anthropic base URL from ClientOptions.BaseURL: %s", baseURL)
 	} else if baseURL, err = anthropicBaseURLFromEnv(opts); err != nil {
 		return nil, err
 	}
@@ -187,13 +187,13 @@ func anthropicBaseURLFromEnv(opts ClientOptions) (*url.URL, error) {
 	if baseURLStr == "" {
 		if opts.URL != nil && opts.URL.Host != "" {
 			baseURLStr = opts.URL.Scheme + "://" + opts.URL.Host
-			klog.V(1).Infof("Using base URL from ClientOptions: %s", baseURLStr)
+			klog.V(4).Infof("Using base URL from ClientOptions: %s", baseURLStr)
 		} else {
 			baseURLStr = defaultAnthropicBaseURL
-			klog.V(1).Infof("Using default Anthropic endpoint: %s", baseURLStr)
+			klog.V(4).Infof("Using default Anthropic endpoint: %s", baseURLStr)
 		}
 	} else {
-		klog.V(1).Infof("Using Anthropic base URL from environment: %s", baseURLStr)
+		klog.V(4).Infof("Using Anthropic base URL from environment: %s", baseURLStr)
 	}
 
 	baseURL, err := url.Parse(baseURLStr)
@@ -269,7 +269,7 @@ func (c *AnthropicClient) ListModels(ctx context.Context) ([]string, error) {
 
 	if httpResp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(httpResp.Body)
-		klog.V(1).Infof("API returned error status %d, falling back to hardcoded list: %s", httpResp.StatusCode, string(body))
+		klog.V(4).Infof("API returned error status %d, falling back to hardcoded list: %s", httpResp.StatusCode, string(body))
 		return anthropicHardcodedModels, nil
 	}
 
@@ -746,7 +746,8 @@ func (c *anthropicChat) Send(ctx context.Context, contents ...any) (ChatResponse
 	// Execute request
 	httpResp, err := c.client.streamClient.Do(httpReq)
 	if err != nil {
-		klog.Errorf("HTTP request failed: %v", err)
+		// The error names the endpoint.
+		klog.V(4).Infof("HTTP request failed: %v", err)
 		return nil, fmt.Errorf("executing request: %w", err)
 	}
 	defer httpResp.Body.Close()
@@ -754,7 +755,8 @@ func (c *anthropicChat) Send(ctx context.Context, contents ...any) (ChatResponse
 	// Handle non-200 responses
 	if httpResp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(httpResp.Body)
-		klog.Errorf("Anthropic API returned error: status=%d, body=%s", httpResp.StatusCode, string(body))
+		// The body can carry what the endpoint echoes back.
+		klog.V(4).Infof("Anthropic API returned error: status=%d, body=%s", httpResp.StatusCode, string(body))
 		var errorResp anthropicErrorResponse
 		if err := json.Unmarshal(body, &errorResp); err == nil {
 			return nil, NewAPIError(httpResp.StatusCode, errorResp.Error.Message, fmt.Errorf("%s: %s", errorResp.Error.Type, errorResp.Error.Message))
@@ -851,7 +853,7 @@ func (c *anthropicChat) SendStreaming(ctx context.Context, contents ...any) (Cha
 	// Build URL
 	u := c.client.baseURL.JoinPath("v1", "messages")
 	reqURL := u.String()
-	klog.V(1).Infof("Sending streaming POST request to: %s", reqURL)
+	klog.V(4).Infof("Sending streaming POST request to: %s", reqURL)
 
 	// Create HTTP request; the idle timer below cancels its context.
 	ctx, cancel := context.WithCancelCause(ctx)
@@ -885,7 +887,8 @@ func (c *anthropicChat) SendStreaming(ctx context.Context, contents ...any) (Cha
 			ue.Err = cause
 		}
 		cancel(nil)
-		klog.Errorf("Streaming HTTP request failed: %v", err)
+		// The error names the endpoint.
+		klog.V(4).Infof("Streaming HTTP request failed: %v", err)
 		return nil, fmt.Errorf("executing request: %w", err)
 	}
 	idle.Reset(c.client.streamIdle)
@@ -897,7 +900,8 @@ func (c *anthropicChat) SendStreaming(ctx context.Context, contents ...any) (Cha
 		defer httpResp.Body.Close()
 		body, _ := io.ReadAll(httpResp.Body)
 		idle.Stop()
-		klog.Errorf("Anthropic streaming API returned error: status=%d, body=%s", httpResp.StatusCode, string(body))
+		// The body can carry what the endpoint echoes back.
+		klog.V(4).Infof("Anthropic streaming API returned error: status=%d, body=%s", httpResp.StatusCode, string(body))
 		var errorResp anthropicErrorResponse
 		if err := json.Unmarshal(body, &errorResp); err == nil {
 			return nil, NewAPIError(httpResp.StatusCode, errorResp.Error.Message, fmt.Errorf("%s: %s", errorResp.Error.Type, errorResp.Error.Message))
@@ -1169,7 +1173,10 @@ func (c *anthropicChat) SendStreaming(ctx context.Context, contents ...any) (Cha
 				yield(finalResponse, nil)
 			case "error":
 				// e.g. overloaded_error mid-stream: the output is incomplete, so commit nothing.
-				yield(nil, fmt.Errorf("stream error: %s: %s", event.Error.Type, event.Error.Message))
+				// An *APIError with the status the error type stands for, so callers classify
+				// it as the same error before the stream began.
+				yield(nil, NewAPIError(streamErrorStatus(event.Error.Type, ""), event.Error.Message,
+					fmt.Errorf("stream error: %s", event.Error.Type)))
 				return
 			default:
 				klog.V(2).Infof("Unhandled event type: %s", event.Type)
@@ -1190,10 +1197,13 @@ func (c *anthropicChat) SendStreaming(ctx context.Context, contents ...any) (Cha
 			return
 		}
 		// Read the body's end so HTTP/1.1 can reuse the connection (an early Close
-		// often drops it, even on Go 1.27); a body held open costs at most 50ms.
-		idle.Reset(50 * time.Millisecond)
-		_, _ = io.CopyN(io.Discard, httpResp.Body, 256<<10)
+		// often drops it, even on Go 1.27); a body held open costs at most 50ms. That
+		// cut is not a timeout: the reply is whole, and a transport that reads the
+		// request's cause must not take the call for one that timed out.
 		idle.Stop()
+		drained := time.AfterFunc(50*time.Millisecond, func() { cancel(errAnthropicBodyDrained) })
+		_, _ = io.CopyN(io.Discard, httpResp.Body, 256<<10)
+		drained.Stop()
 
 		klog.V(1).Infof("Streaming completed: textBlocks=%d, toolUses=%d, totalEvents=%d", len(textByIndex), len(toolUses), eventCount)
 
@@ -1477,3 +1487,7 @@ func (r *anthropicCompletionResponse) UsageMetadata() any {
 	}
 	return r.chatResponse.UsageMetadata()
 }
+
+// errAnthropicBodyDrained is the cause of a whole stream's context, cancelled because
+// its body stayed open after message_stop.
+var errAnthropicBodyDrained = errors.New("anthropic stream drained after message_stop")
