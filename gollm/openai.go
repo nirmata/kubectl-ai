@@ -341,7 +341,8 @@ func (cs *openAIChatSession) addInput(contents []any) ([]openai.ChatCompletionMe
 // failed records that the request for contents failed; its input stays in the history.
 // before is the history addInput returned for it.
 func (cs *openAIChatSession) failed(contents []any, before []openai.ChatCompletionMessageParamUnion) {
-	cs.failedInput, cs.failedLen, cs.failedBefore = contents, len(cs.history), before
+	// A copy: a caller may reuse its slice, and a later input must not look like a resend.
+	cs.failedInput, cs.failedLen, cs.failedBefore = slices.Clone(contents), len(cs.history), before
 }
 
 // failedRequest records a request that failed before any reply. One the endpoint
@@ -500,13 +501,16 @@ func (cs *openAIChatSession) SendStreaming(ctx context.Context, contents ...any)
 		defer stream.Close()
 		// Unless the reply is added to the history, the input stays as for a failed
 		// request: a stream that failed, was refused, came back empty, or that the
-		// caller stopped reading.
-		replied := false
-		defer func() {
-			if !replied {
+		// caller stopped reading. An error is recorded before it is yielded, so a
+		// caller that resends from inside the loop sends a resend.
+		settled := false
+		fail := func() {
+			if !settled {
+				settled = true
 				cs.failed(contents, before)
 			}
-		}()
+		}
+		defer fail()
 
 		var lastResponseChunk *openAIChatStreamResponse
 		var currentContent strings.Builder
@@ -536,6 +540,7 @@ func (cs *openAIChatSession) SendStreaming(ctx context.Context, contents ...any)
 			// Handle refusal completion
 			if refusal, ok := acc.JustFinishedRefusal(); ok {
 				klog.V(2).Infof("Refusal stream finished: %v", refusal)
+				fail()
 				yield(nil, fmt.Errorf("model refused to respond: %v", refusal))
 				return
 			}
@@ -592,6 +597,7 @@ func (cs *openAIChatSession) SendStreaming(ctx context.Context, contents ...any)
 		if err := stream.Err(); err != nil { // a partial reply is not kept
 			// The error text can carry the endpoint and the response body.
 			klog.V(4).Infof("Error in OpenAI streaming: %v", err)
+			fail()
 			yield(nil, openAIStreamError(streamCause(ctx, err)))
 			return
 		}
@@ -599,7 +605,7 @@ func (cs *openAIChatSession) SendStreaming(ctx context.Context, contents ...any)
 
 		// Update conversation history with the complete message
 		if lastResponseChunk != nil {
-			replied = cs.appendReply(openai.ChatCompletionMessage{
+			settled = cs.appendReply(openai.ChatCompletionMessage{
 				Content:   currentContent.String(),
 				Role:      "assistant",
 				ToolCalls: currentToolCalls,

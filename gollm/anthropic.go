@@ -1197,10 +1197,13 @@ func (c *anthropicChat) SendStreaming(ctx context.Context, contents ...any) (Cha
 			return
 		}
 		// Read the body's end so HTTP/1.1 can reuse the connection (an early Close
-		// often drops it, even on Go 1.27); a body held open costs at most 50ms.
-		idle.Reset(50 * time.Millisecond)
-		_, _ = io.CopyN(io.Discard, httpResp.Body, 256<<10)
+		// often drops it, even on Go 1.27); a body held open costs at most 50ms. That
+		// cut is not a timeout: the reply is whole, and a transport that reads the
+		// request's cause must not take the call for one that timed out.
 		idle.Stop()
+		drained := time.AfterFunc(50*time.Millisecond, func() { cancel(errAnthropicBodyDrained) })
+		_, _ = io.CopyN(io.Discard, httpResp.Body, 256<<10)
+		drained.Stop()
 
 		klog.V(1).Infof("Streaming completed: textBlocks=%d, toolUses=%d, totalEvents=%d", len(textByIndex), len(toolUses), eventCount)
 
@@ -1484,3 +1487,7 @@ func (r *anthropicCompletionResponse) UsageMetadata() any {
 	}
 	return r.chatResponse.UsageMetadata()
 }
+
+// errAnthropicBodyDrained is the cause of a whole stream's context, cancelled because
+// its body stayed open after message_stop.
+var errAnthropicBodyDrained = errors.New("anthropic stream drained after message_stop")

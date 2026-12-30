@@ -628,3 +628,85 @@ func TestOpenAIUnansweredInputResentOnce(t *testing.T) {
 		})
 	}
 }
+
+// A stream's failure is recorded before its error reaches the caller: a caller that
+// resends from inside the loop sends the input once, and the loop's end does not undo
+// that resend's turn.
+func TestOpenAIStreamFailureRecordedBeforeItIsYielded(t *testing.T) {
+	for name, first := range map[string]func(w http.ResponseWriter){
+		"stream error": func(w http.ResponseWriter) {
+			writeChunk(w, textChunk("partial"))
+			writeChunk(w, `{"error":{"message":"boom","type":"server_error"}}`)
+		},
+		"refusal": func(w http.ResponseWriter) {
+			writeChunk(w, `{"id":"c1","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"role":"assistant","refusal":"no"}}]}`)
+			writeChunk(w, `{"id":"c1","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`)
+			writeChunk(w, "[DONE]")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := newChatServer(t, func(w http.ResponseWriter, _ *http.Request, n int) {
+				if n == 1 {
+					w.Header().Set("Content-Type", "text/event-stream")
+					first(w)
+					return
+				}
+				writeCompletion(w, "ok")
+			})
+			chat := newTestOpenAIClient(t, srv.URL).StartChat("sys", "m")
+			it, err := chat.SendStreaming(context.Background(), "a")
+			if err != nil {
+				t.Fatal(err)
+			}
+			resent := false
+			for _, err := range it {
+				if err != nil {
+					if _, err := chat.Send(context.Background(), "a"); err != nil {
+						t.Fatal(err)
+					}
+					resent = true
+					break
+				}
+			}
+			if !resent {
+				t.Fatal("the stream reported no error")
+			}
+			if _, err := chat.Send(context.Background(), "b"); err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Join(messageShape(t, srv.body(t, 1)), "|"); got != "system:sys|user:a" {
+				t.Errorf("resend sent %s", got)
+			}
+			if got := strings.Join(messageShape(t, srv.body(t, 2)), "|"); got != "system:sys|user:a|assistant:ok|user:b" {
+				t.Errorf("next turn sent %s", got)
+			}
+		})
+	}
+}
+
+// The failed input is kept as a copy: a caller that reuses its slice for the next
+// input sends that input, not a resend.
+func TestOpenAIFailedInputIsACopy(t *testing.T) {
+	srv := newChatServer(t, func(w http.ResponseWriter, _ *http.Request, n int) {
+		if n == 1 {
+			w.Header().Set("Content-Type", "text/event-stream")
+			writeChunk(w, textChunk("partial"))
+			writeChunk(w, `{"error":{"message":"boom","type":"server_error"}}`)
+			return
+		}
+		writeCompletion(w, "ok")
+	})
+	chat := newTestOpenAIClient(t, srv.URL).StartChat("sys", "m")
+	buf := []any{"a"}
+	it, err := chat.SendStreaming(context.Background(), buf...)
+	if e := drainOpenAI(t, it, err); e == nil {
+		t.Fatal("the failing stream reported no error")
+	}
+	buf[0] = "b"
+	if _, err := chat.Send(context.Background(), buf...); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(messageShape(t, srv.body(t, 1)), "|"); got != "system:sys|user:a|user:b" {
+		t.Errorf("next request sent %s", got)
+	}
+}
