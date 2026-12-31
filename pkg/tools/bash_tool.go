@@ -131,7 +131,8 @@ func leadingAssignments(command string) map[string]string {
 }
 
 // deviceTargets are files a command may redirect to or read from whatever the allowed
-// directories are: they hold no data (`2>/dev/null`) or are the command's own streams.
+// directories are: they hold no data (`2>/dev/null`) or are the command's own streams. Only a
+// path written literally as one of them is accepted, not one that expands to it.
 var deviceTargets = map[string]bool{
 	"/dev/null":   true,
 	"/dev/stdout": true,
@@ -185,6 +186,9 @@ func validateShellCommandPaths(command, workDir string, allowedDirs []string) er
 
 	// Validate each extracted path
 	for rawPath := range extractedPaths {
+		if deviceTargets[rawPath] {
+			continue
+		}
 		// The path must be allowed with the environment's values and with the command's own.
 		bindings := []map[string]string{nil}
 		if len(local) > 0 {
@@ -222,9 +226,6 @@ func validateExpandedPath(rawPath string, vars map[string]string, workDir string
 
 	// Normalize the path (clean up .. and .)
 	absPath = filepath.Clean(absPath)
-	if deviceTargets[absPath] {
-		return nil
-	}
 
 	// Check if path is within any allowed directory
 	allowed := false

@@ -72,6 +72,9 @@ func TestValidateShellCommandPaths(t *testing.T) {
 		"echo hi > /etc/x",
 		"cat /etc/os-release",
 		"echo x > /dev/sda",
+		"echo x > /dev/null/../../etc/passwd",
+		// Only a literal device path is accepted, not one that expands to it.
+		"echo x > ${SKILL_DIR}/../../../../../../dev/null",
 		// The command points the variable outside the allowed directories: refused although the
 		// environment's value is inside them.
 		"SKILL_DIR=/etc && cat $SKILL_DIR/passwd",
