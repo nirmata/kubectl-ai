@@ -37,8 +37,8 @@ func expandShellVar(value string) (string, error) {
 	return expandShellVarWith(value, nil)
 }
 
-// expandShellVarWith expands value like expandShellVar, taking a variable from local when the
-// command itself sets it (see leadingAssignments) and from the process environment otherwise.
+// expandShellVarWith expands value like expandShellVar, taking a variable from local when it is
+// there and from the process environment otherwise.
 func expandShellVarWith(value string, local map[string]string) (string, error) {
 	if strings.Contains(value, "~") {
 		if len(value) >= 2 && value[0] == '~' && os.IsPathSeparator(value[1]) {
@@ -74,15 +74,16 @@ var rebindsVarsRe = regexp.MustCompile(
 	`\b(?:eval|source|declare|typeset|local|readonly|unset|read|mapfile|readarray|getopts|for|select|printf|let)\b|(?:^|[;&|(\s])\.\s`)
 
 // leadingAssignments returns the variables a command sets, with literal values, before anything
-// else in it runs, as the shell sees them when it expands the rest of the command. A model that
-// follows a skill's `bash ${SKILL_DIR}/scripts/x.sh` often writes
-// `SKILL_DIR=/path/to/skill && bash ${SKILL_DIR}/scripts/x.sh`; expanding SKILL_DIR from this
-// process's environment instead gives `/scripts/x.sh`, a path the command never touches.
+// else in it runs. A model that follows a skill's `bash ${SKILL_DIR}/scripts/x.sh` often writes
+// `SKILL_DIR=/path/to/skill && bash ${SKILL_DIR}/scripts/x.sh`. validateShellCommandPaths checks
+// each path with these values as well as with the environment's, so a command that points a
+// variable outside the allowed directories is refused even when the environment's value is
+// inside them. It never accepts a path on these values alone: bash does not always use them (a
+// child shell does not inherit an unexported variable, and bash rebinds some names itself).
 //
 // A variable that the rest of the command assigns again is left out, and so is one whose value
 // bash would split, glob or tilde-expand differently. Every variable is left out when the
-// command sets IFS or the rest can rebind variables (rebindsVarsRe). Paths that use a variable
-// left out are expanded from the environment, as before.
+// command sets IFS or the rest can rebind variables (rebindsVarsRe).
 func leadingAssignments(command string) map[string]string {
 	local := map[string]string{}
 	rest := command
@@ -184,43 +185,59 @@ func validateShellCommandPaths(command, workDir string, allowedDirs []string) er
 
 	// Validate each extracted path
 	for rawPath := range extractedPaths {
-		// Expand variables in path
-		expandedPath, err := expandShellVarWith(rawPath, local)
-		if err != nil {
-			return fmt.Errorf("failed to expand path %q: %w", rawPath, err)
+		// The path must be allowed with the environment's values and with the command's own.
+		bindings := []map[string]string{nil}
+		if len(local) > 0 {
+			bindings = append(bindings, local)
 		}
-
-		// Resolve to absolute path
-		var absPath string
-		if filepath.IsAbs(expandedPath) {
-			absPath = expandedPath
-		} else {
-			absPath = filepath.Join(workDir, expandedPath)
-		}
-		absPath, err = filepath.Abs(absPath)
-		if err != nil {
-			return fmt.Errorf("failed to resolve absolute path for %q: %w", expandedPath, err)
-		}
-
-		// Normalize the path (clean up .. and .)
-		absPath = filepath.Clean(absPath)
-		if deviceTargets[absPath] {
-			continue
-		}
-
-		// Check if path is within any allowed directory
-		allowed := false
-		for _, allowedDir := range normalizedAllowedDirs {
-			relPath, err := filepath.Rel(allowedDir, absPath)
-			if err == nil && !strings.HasPrefix(relPath, "..") {
-				allowed = true
-				break
+		for _, vars := range bindings {
+			if err := validateExpandedPath(rawPath, vars, workDir, normalizedAllowedDirs); err != nil {
+				return err
 			}
 		}
+	}
 
-		if !allowed {
-			return fmt.Errorf("access denied: path %q is outside allowed directories", absPath)
+	return nil
+}
+
+// validateExpandedPath expands rawPath with vars and refuses it when it resolves outside every
+// allowed directory.
+func validateExpandedPath(rawPath string, vars map[string]string, workDir string, normalizedAllowedDirs []string) error {
+	expandedPath, err := expandShellVarWith(rawPath, vars)
+	if err != nil {
+		return fmt.Errorf("failed to expand path %q: %w", rawPath, err)
+	}
+
+	// Resolve to absolute path
+	var absPath string
+	if filepath.IsAbs(expandedPath) {
+		absPath = expandedPath
+	} else {
+		absPath = filepath.Join(workDir, expandedPath)
+	}
+	absPath, err = filepath.Abs(absPath)
+	if err != nil {
+		return fmt.Errorf("failed to resolve absolute path for %q: %w", expandedPath, err)
+	}
+
+	// Normalize the path (clean up .. and .)
+	absPath = filepath.Clean(absPath)
+	if deviceTargets[absPath] {
+		return nil
+	}
+
+	// Check if path is within any allowed directory
+	allowed := false
+	for _, allowedDir := range normalizedAllowedDirs {
+		relPath, err := filepath.Rel(allowedDir, absPath)
+		if err == nil && !strings.HasPrefix(relPath, "..") {
+			allowed = true
+			break
 		}
+	}
+
+	if !allowed {
+		return fmt.Errorf("access denied: path %q is outside allowed directories", absPath)
 	}
 
 	return nil

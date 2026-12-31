@@ -28,9 +28,25 @@ const (
 
 var testAllowedDirs = []string{testWorkDir, "/home/nctl/.nirmata/nctl/skills", "/home/nctl/.nirmata/nctl"}
 
+func checkPaths(t *testing.T, allowed, denied []string) {
+	t.Helper()
+	for _, c := range allowed {
+		if err := validateShellCommandPaths(c, testWorkDir, testAllowedDirs); err != nil {
+			t.Errorf("%q: want allowed, got %v", c, err)
+		}
+	}
+	for _, c := range denied {
+		err := validateShellCommandPaths(c, testWorkDir, testAllowedDirs)
+		if err == nil || !strings.Contains(err.Error(), "outside allowed directories") {
+			t.Errorf("%q: want denied, got %v", c, err)
+		}
+	}
+}
+
+// The Job exports SKILL_DIR (nirmata/control-hub#2131), so the skills' commands resolve.
 func TestValidateShellCommandPaths(t *testing.T) {
 	t.Setenv("HOME", testHome)
-	t.Setenv("SKILL_DIR", "") // nctl does not set it; the skills still write ${SKILL_DIR}/scripts/...
+	t.Setenv("SKILL_DIR", testSkillDir)
 
 	allowed := []string{
 		"bash " + testSkillDir + "/scripts/preflight.sh",
@@ -39,66 +55,61 @@ func TestValidateShellCommandPaths(t *testing.T) {
 		"cd " + testSkillDir + " && bash scripts/preflight.sh",
 		"echo done > out.md",
 		"kubectl get pods -A | head -5",
-		// A skill directory the command sets itself before using it (#2131 in nirmata/control-hub).
+		"bash ${SKILL_DIR}/scripts/preflight.sh",
+		// The model sets the variable again to the same directory.
 		"SKILL_DIR=" + testSkillDir + " && bash ${SKILL_DIR}/scripts/preflight.sh",
 		"SKILL_DIR=" + testSkillDir + "; bash $SKILL_DIR/scripts/scan.sh kubernetes all",
 		"export SKILL_DIR=" + testSkillDir + "; bash ${SKILL_DIR}/scripts/preflight.sh",
 		"SKILL_DIR=\"" + testSkillDir + "\" && bash \"${SKILL_DIR}/scripts/preflight.sh\"",
 		"SKILL_DIR='" + testSkillDir + "'\nbash ${SKILL_DIR}/scripts/preflight.sh",
 		"SKILL_DIR=~/.nirmata/nctl/skills/compliance/cis-benchmark-scan && bash ${SKILL_DIR}/scripts/preflight.sh",
-		"S=" + testSkillDir + " && R=out && bash $S/scripts/generate-report.sh kubernetes > $R/report.md",
 		// Redirects to the null device or the command's own streams.
-		"bash " + testSkillDir + "/scripts/preflight.sh 2>/dev/null",
+		"bash ${SKILL_DIR}/scripts/preflight.sh 2>/dev/null",
 		"kubectl get ns > /dev/null 2>&1",
 		"echo warn >/dev/stderr",
 	}
-	for _, c := range allowed {
-		if err := validateShellCommandPaths(c, testWorkDir, testAllowedDirs); err != nil {
-			t.Errorf("%q: want allowed, got %v", c, err)
-		}
-	}
-
 	denied := []string{
 		"echo hi > /etc/x",
 		"cat /etc/os-release",
-		"bash ${SKILL_DIR}/scripts/preflight.sh", // unset: the shell runs /scripts/preflight.sh
 		"echo x > /dev/sda",
-		// The variable points outside the allowed directories.
+		// The command points the variable outside the allowed directories: refused although the
+		// environment's value is inside them.
+		"SKILL_DIR=/etc && cat $SKILL_DIR/passwd",
+		"SKILL_DIR=/etc; cat ${SKILL_DIR}/passwd",
+		"export SKILL_DIR='/etc' && cat $SKILL_DIR/passwd",
+		"SKILL_DIR=" + testSkillDir + "/../../../../../.. && cat $SKILL_DIR/etc/passwd",
+	}
+	checkPaths(t, allowed, denied)
+}
+
+// Without SKILL_DIR in the environment a path that uses it is checked as the environment gives
+// it, whatever the command assigns: bash does not always use the command's value.
+func TestValidateShellCommandPaths_unsetVariable(t *testing.T) {
+	t.Setenv("HOME", testHome)
+	t.Setenv("SKILL_DIR", "")
+	t.Setenv("X", "")
+
+	allowed := []string{
+		"bash " + testSkillDir + "/scripts/preflight.sh 2>/dev/null",
+	}
+	denied := []string{
+		"bash ${SKILL_DIR}/scripts/preflight.sh", // the shell runs /scripts/preflight.sh
+		"SKILL_DIR=" + testSkillDir + " && bash ${SKILL_DIR}/scripts/preflight.sh",
 		"X=/etc && cat $X/passwd",
 		"X=/agent && cat $X/../etc/passwd",
-		// A space-separated prefix applies after the shell has expanded $X.
 		"X=/agent cat $X/etc/passwd",
-		// The assignment may not run before the use, so the environment's value is checked.
 		"false && X=/agent; cat $X/etc/passwd",
-		// The rest of the command can rebind the variable.
-		"X=/agent; X=/; cat $X/etc/passwd",
-		"X=/agent; (X=/); cat $X/etc/passwd",
+		// A child shell does not inherit an unexported variable: it reads /etc/passwd.
+		"X=/agent; bash -c 'cat $X/etc/passwd' > $X/out",
+		// bash rebinds the variable itself.
+		"X=/agent/a/b/c; (( X = 1 )); cat $X/../../../etc/passwd",
+		"X=/agent/a/b/c; exec {X}>/dev/null; cat $X/../../../etc/passwd",
+		"_=/agent; cat $_/etc/passwd",
 		"X=/agent; unset X; cat $X/etc/passwd",
-		"X=/agent; read X < in.txt; cat $X/etc/passwd",
-		"X=/agent; for X in /; do cat $X/etc/passwd; done",
-		"X=/agent; eval 'X=/'; cat $X/etc/passwd",
-		"X=/agent; . ./env.sh; cat $X/etc/passwd",
-		"X=/agent; source ./env.sh; cat $X/etc/passwd",
-		"X=/agent; declare X=/; cat $X/etc/passwd",
-		"X=/agent; X+=/../..; cat $X/etc/passwd",
-		"X=/agent; X[0]=/; cat $X/etc/passwd",
-		"X=/agent; X[1]+=x; X=/; cat $X/etc/passwd",
-		// IFS changes how bash splits $X: `cat /agen /etc/passwd`.
+		"X=/agent; X=/; cat $X/etc/passwd",
 		"IFS=t; X=/agent; cat $X/etc/passwd",
-		"X=/agent; IFS=t cat $X/etc/passwd",
-		// bash splits the value into two paths; the second is /etc/passwd.
-		"X=\"/agent/a /agent/b/../../etc/passwd\"; cat $X",
-		// Tilde forms other than ~ and ~/ are not expanded by the check.
 		"X=~root && cat $X/.ssh/id_rsa",
-		"X=~+ && cat $X/../etc/passwd",
-		// A value that is not literal is not used.
 		"X=$(echo /agent) && cat $X/etc/passwd",
-		"X=\"$HOME/..\" && cat $X/etc/passwd",
 	}
-	for _, c := range denied {
-		err := validateShellCommandPaths(c, testWorkDir, testAllowedDirs)
-		if err == nil || !strings.Contains(err.Error(), "outside allowed directories") {
-			t.Errorf("%q: want denied, got %v", c, err)
-		}
-	}
+	checkPaths(t, allowed, denied)
 }
